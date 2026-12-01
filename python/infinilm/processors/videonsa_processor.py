@@ -62,6 +62,9 @@ def decode_video_frames(video_path, num_frames=None):
         cap.release()
 
 
+_FROZEN_VIDEONSA_PRECISION = os.environ.get("INFINILM_VIDEONSA_PRECISION_PROFILE") == "frozen"
+
+
 class VideoNSAProcessor(InfinilmProcessor):
     def __init__(self, model_dir_path: str):
         self.config = AutoConfig.from_pretrained(model_dir_path, trust_remote_code=True)
@@ -235,7 +238,7 @@ class VideoNSAProcessor(InfinilmProcessor):
         return start_pos + length
 
     def _append_visual_positions(
-        self, axes, grid, span_len, start_pos, second_per_grid=0.0
+        self, axes, grid, span_len, start_pos, second_per_grid=None
     ):
         spatial_merge_size = int(
             getattr(
@@ -251,12 +254,18 @@ class VideoNSAProcessor(InfinilmProcessor):
         llm_grid_t = max(1, grid_t)
         llm_grid_h = max(1, grid_h // spatial_merge_size)
         llm_grid_w = max(1, grid_w // spatial_merge_size)
-        # VideoNSA upstream casts the interval to the frame index's int64
-        # dtype before scaling. Preserve that order for fractional intervals.
-        time_positions = [
-            int(frame * int(second_per_grid) * tokens_per_second)
-            for frame in range(llm_grid_t)
-        ]
+        if second_per_grid is None:
+            second_per_grid = 1.0 if _FROZEN_VIDEONSA_PRECISION else 0.0
+        if _FROZEN_VIDEONSA_PRECISION:
+            step = max(1, int(round(tokens_per_second * second_per_grid)))
+            time_positions = range(0, llm_grid_t * step, step)
+        else:
+            # VideoNSA upstream casts the interval to the frame index's int64
+            # dtype before scaling. Preserve that order for fractional intervals.
+            time_positions = [
+                int(frame * int(second_per_grid) * tokens_per_second)
+                for frame in range(llm_grid_t)
+            ]
 
         t_ids, h_ids, w_ids = [], [], []
         for t in time_positions:
