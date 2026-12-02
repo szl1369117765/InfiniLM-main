@@ -317,8 +317,8 @@ struct BatchMetadata {
     bool packed_all_flashmla{};
     bool packed_c4_flashmla{};
     bool grouped_verify_mla{};
-    bool tile_verify_shared_expert{};
-    bool tile_verify_routed_experts{};
+    size_t tile_verify_shared_expert{};
+    size_t tile_verify_routed_experts{};
     std::array<std::array<Tensor, 3>, 3> verify_tail_schedules{};
     bool c4_decode_row_shard{};
     bool c4_decode_score_shard{};
@@ -1832,11 +1832,18 @@ public:
                 batch.packed_compressor_projection = true;
                 batch.packed_logits_matrix = true;
             }
-            batch.tile_verify_shared_expert = verify_rows > 8
-                && env_enabled(c8_batched_verify ? "INFINILM_MTP_GRAPH_C8_SHARED_EXPERT_TILES"
-                                                : "INFINILM_MTP_GRAPH_C3_VERIFY_SHARED_EXPERT_TILES");
-            batch.tile_verify_routed_experts = c8_batched_verify && verify_rows > 8
-                && env_enabled("INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILES");
+            if (verify_rows > 8 && env_enabled(c8_batched_verify
+                    ? "INFINILM_MTP_GRAPH_C8_SHARED_EXPERT_TILES"
+                    : "INFINILM_MTP_GRAPH_C3_VERIFY_SHARED_EXPERT_TILES")) {
+                batch.tile_verify_shared_expert = 8;
+            }
+            if (c8_batched_verify && verify_rows > 8
+                    && env_enabled("INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILES")) {
+                // Eight depth-two candidates have 24 Target rows. Two 12-row
+                // tiles can use the existing Hygon M12 routed-expert kernel.
+                batch.tile_verify_routed_experts = verify_rows == 24
+                    && env_enabled("INFINILM_MTP_GRAPH_C8_ROUTED_EXPERT_TILE12") ? 12 : 8;
+            }
             batch.c4_decode_row_shard = c8_batched_verify && verify_rows % kMtpWideOwners == 0
                 && env_enabled("INFINILM_MTP_GRAPH_C8_C4_ROW_SHARD");
             // Both M=16 and the two-row shards use the same MMAC scoring

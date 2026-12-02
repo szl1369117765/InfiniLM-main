@@ -37,6 +37,6 @@ runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &que
 // and combine shared expert output before applying the residual.
 runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Tensor &input,
                                    const RoutedExperts &routing, const W8A8ExpertWeights &weights,
-                                   double swiglu_limit, std::optional<double> routed_scale, bool tile_decode = false);
+                                   double swiglu_limit, std::optional<double> routed_scale, size_t decode_tile_rows = 0);
 
 } // namespace infinilm::models::deepseek_v4
