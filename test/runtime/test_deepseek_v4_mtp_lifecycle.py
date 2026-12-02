@@ -628,16 +628,22 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                 return self
 
         hidden = (Hidden(),)
-        for shared, prompt, expected_batches, needed in (
-            (False, 255, [("left",), ("right",)], 8),
-            (True, 512, [("left", "right")], 3),
+        for shared, prompt, expected_batches, needed, pages, prefill_limit in (
+            (False, 255, [("left",), ("right",)], 8, 8, None),
+            (True, 512, [("left", "right")], 3, 8, None),
+            # The last anchor is emitted without occupying another KV page.
+            (True, 505, [("left", "right")], 2, 4, None),
+            # Separate prefill batches may still share the decode batch.
+            (True, 505, [("left",), ("right",)], 2, 4, 512),
         ):
-            with self.subTest(shared=shared), patch.dict(
+            with self.subTest(shared=shared, prompt=prompt, prefill_limit=prefill_limit), patch.dict(
                 os.environ, {"INFINILM_MTP_SHARE_BRANCH_PREFIX": str(int(shared)),
                              "INFINILM_MTP_BRANCH_DIRECT_GRAPH": "0"}
             ):
                 self.transport = self.native_transport._V4Transport(self.target, object(), None, 256)
-                self.engine = self.make_engine(2, 3, (1, 2, 3), "packed", 8)
+                self.engine = self.make_engine(2, 3, (1, 2, 3), "packed", pages)
+                if prefill_limit:
+                    self.engine.scheduler.max_num_batched_tokens = prefill_limit
                 requests = {
                     owner: self.llm.InferenceRequest(
                         owner, prompt_token_ids=[7] * prompt,
@@ -652,6 +658,8 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                 batches = []
 
                 def prefill(owners, model_input):
+                    if prefill_limit and "right" in owners:
+                        self.assertFalse(requests["left"].is_finished())
                     batches.append(tuple(owners))
                     for owner in owners:
                         self.transport.states[owner] = self.native_transport._DraftState(
@@ -683,7 +691,7 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                 self.assertFalse(self.engine.model_runner.deepseek_v4_mtp_runner.failed)
                 self.engine.scheduler.speculative_cache_ops.assert_idle()
                 self.assertFalse(self.transport.states)
-                self.assert_usable_pages(8)
+                self.assert_usable_pages(pages)
 
     def test_owner_scratch_oom_releases_unsubmitted_reservation(self):
         self.transport.page_size = 256

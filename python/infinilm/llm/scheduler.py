@@ -1155,10 +1155,12 @@ class Scheduler:
             )
 
         # Calculate blocks needed for the new request
-        total_length = request.get_prompt_length() - num_local_computed_tokens
-        total_length += request.sampling_params.max_tokens
-        num_blocks_needed = (total_length + self.block_size - 1) // self.block_size
-        total_required_blocks += num_blocks_needed
+        if request.speculative_page_budget:
+            total_required_blocks += request.speculative_page_budget
+        else:
+            total_length = request.get_prompt_length() - num_local_computed_tokens
+            total_length += request.sampling_params.max_tokens
+            total_required_blocks += (total_length + self.block_size - 1) // self.block_size
 
         # Include decode headroom for WAITING_FOR_REMOTE_KVS requests, which
         # hold prompt blocks but will also need decode blocks once promoted.
@@ -1171,6 +1173,8 @@ class Scheduler:
         return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
 
     def _get_remaining_kv_blocks(self, request: InferenceRequest) -> int:
+        if request.speculative_page_budget:
+            return max(request.speculative_page_budget - len(request.block_table), 0)
         total_length = request.get_prompt_length()
         total_length += request.sampling_params.max_tokens
         total_required_blocks = (total_length + self.block_size - 1) // self.block_size
