@@ -14,6 +14,7 @@ class DeepSeekV4MTPRunner:
     def __init__(
         self, target, transport, cache_token_capacity, *, num_draft_tokens=1,
         branch_draft_lengths=None, branch_execution="serial", allow_stochastic=False,
+        branch_owner_capacity=1,
     ):
         self.target = target
         self.transport = transport
@@ -22,6 +23,16 @@ class DeepSeekV4MTPRunner:
             k for k in (branch_draft_lengths or ()) if k <= num_draft_tokens
         )
         self.branch_execution = branch_execution
+        self.branch_owner_capacity = branch_owner_capacity
+        self.branch_direct_group_size = branch_owner_capacity
+        if branch_execution == "packed" and branch_owner_capacity > 1:
+            # Eight full-depth owners can exceed the device's captured Graph
+            # workspace even when their KV pages fit. Three is the tested default.
+            group_size = int(os.getenv("INFINILM_MTP_BRANCH_DIRECT_GROUP_SIZE",
+                                       str(min(3, branch_owner_capacity))))
+            if not 1 <= group_size <= branch_owner_capacity:
+                raise ValueError("Direct branch group size must fit the configured owner capacity")
+            self.branch_direct_group_size = group_size
         self.cache_token_capacity = cache_token_capacity
         self.allow_stochastic = allow_stochastic
         self.max_context = min(
@@ -55,7 +66,18 @@ class DeepSeekV4MTPRunner:
             )
         if request.get_prompt_length() + params.max_tokens > self.max_context:
             raise ValueError("classic DeepSeek V4 MTP request exceeds available context")
-        if self.branch_execution in ("packed", "packed-stepwise") and params.max_tokens >= 4:
+        if self.branch_execution == "packed" and self.branch_owner_capacity > 1:
+            page_size = self.transport.page_size
+            end = request.get_prompt_length() + max(0, params.max_tokens - 1)
+            pages = (end + page_size - 1) // page_size
+            branches = 0
+            if params.max_tokens >= 3 and os.getenv("INFINILM_MTP_SHARE_BRANCH_PREFIX") != "1":
+                branches = len(set(min(k, params.max_tokens - 2) for k in self.branch_draft_lengths))
+            budget = pages * (branches + 1)
+            if budget > self.cache_token_capacity // page_size:
+                raise ValueError("classic NextN packed branches exceed available private cache pages")
+            request.speculative_page_budget = budget
+        elif self.branch_execution in ("packed", "packed-stepwise") and params.max_tokens >= 4:
             count = len(set(min(k, params.max_tokens - 2) for k in self.branch_draft_lengths))
             if count > 1:
                 page_size = self.transport.page_size
@@ -89,8 +111,11 @@ class DeepSeekV4MTPRunner:
         try:
             for request in requests:
                 self.validate_request(request)
-            if self.branch_draft_lengths and len(requests) != 1:
-                raise RuntimeError("classic NextN branches require one scheduled owner")
+            if self.branch_draft_lengths and len(requests) > self.branch_owner_capacity:
+                raise RuntimeError(
+                    f"NextN verification received {len(requests)} owners, "
+                    f"above its configured capacity of {self.branch_owner_capacity}"
+                )
             if scheduler_output.is_prefill:
                 return self._prefill(requests, model_input)
             for request in requests:
@@ -178,10 +203,29 @@ class DeepSeekV4MTPRunner:
             )
         return replace(request, draft_tokens=proposals)
 
+    def _branch_candidates(self, request):
+        depths = dict.fromkeys(min(k, len(request.draft_tokens)) for k in self.branch_draft_lengths)
+        return tuple(
+            GreedyVerifyBatch.pack((replace(request, draft_tokens=request.draft_tokens[:k]),),
+                                   self.max_context)
+            for k in depths
+        )
+
     def _verify(self, cache_ops, candidates):
         with cache_ops.verify_batch(candidates) as reservation:
             scratch_tables = ()
-            if self.branch_execution in ("packed", "packed-stepwise"):
+            grouped = self.branch_execution == "packed" and self.branch_owner_capacity > 1
+            shared_prefix = grouped and os.getenv("INFINILM_MTP_SHARE_BRANCH_PREFIX") == "1"
+            if shared_prefix:
+                reservation.require_exclusive_branch_parents()
+            elif grouped:
+                ends = [
+                    tuple(dict.fromkeys(candidate["base_len"] + min(k, candidate["draft_count"])
+                                        for k in self.branch_draft_lengths))
+                    for candidate in candidates
+                ]
+                scratch_tables = reservation.reserve_owner_branch_tables(ends)
+            elif not grouped and self.branch_execution in ("packed", "packed-stepwise"):
                 (parent,) = candidates
                 planned_depths = dict.fromkeys(
                     min(k, parent["draft_count"]) for k in self.branch_draft_lengths
@@ -197,10 +241,16 @@ class DeepSeekV4MTPRunner:
             keep_final_graph = getattr(
                 self.transport, "graph_batched_draft_proposal", False
             )
+            branch_direct = (shared_prefix
+                             and os.getenv("INFINILM_MTP_BRANCH_DIRECT_GRAPH") == "1"
+                             and self.transport.graph_packed_draft
+                             and not self.transport.terminal_tail_trim
+                             and self.transport.graph_packed_direct_enabled()
+                             and reservation.permits_packed_direct_target(tables))
             batched = (
                 (getattr(self.transport, "batched_draft", False) or keep_final_graph)
-                and not self.branch_draft_lengths
-                and (self.num_draft_tokens == 1 or len(candidates) > 1)
+                and (not self.branch_draft_lengths or branch_direct)
+                and (branch_direct or self.num_draft_tokens == 1 or len(candidates) > 1)
                 and all(not candidate["req"].sampling_params.do_sample for candidate in candidates)
             )
             with phase("mtp_draft", sum(row["draft_count"] for row in candidates)):
@@ -213,27 +263,42 @@ class DeepSeekV4MTPRunner:
                         proposal_options["permit_final_batch"] = lambda: (
                             self.transport.graph_packed_direct_enabled() and reservation.permits_packed_direct_target(tables)
                         )
-                    chains = self.transport.propose_batched(
-                        proposals, tables, counts, **proposal_options,
-                    )
+                    if branch_direct and len(proposals) > self.branch_direct_group_size:
+                        chains = []
+                        for begin in range(0, len(proposals), self.branch_direct_group_size):
+                            end = begin + self.branch_direct_group_size
+                            chains.extend(self.transport.propose_batched(
+                                proposals[begin:end], tables[begin:end], counts[begin:end], **proposal_options,
+                            ))
+                    else:
+                        chains = self.transport.propose_batched(
+                            proposals, tables, counts, **proposal_options,
+                        )
                     requests = [replace(request, draft_tokens=chain)
                                 for request, chain in zip(proposals, chains, strict=True)]
                 else:
                     requests = [
                         self._propose(candidate, table) for candidate, table in zip(candidates, tables)
                     ]
-            if self.branch_draft_lengths:
-                (request,) = requests
-                depths = dict.fromkeys(
-                    min(k, len(request.draft_tokens)) for k in self.branch_draft_lengths
-                )
-                branches = tuple(
-                    GreedyVerifyBatch.pack(
-                        (replace(request, draft_tokens=request.draft_tokens[:k]),),
-                        self.max_context,
+            if grouped:
+                groups = tuple(self._branch_candidates(request) for request in requests)
+                if branch_direct:
+                    # Bound native Graph working memory without publishing partial
+                    # request state. The reservation covers every group until commit.
+                    intents = []
+                    for begin in range(0, len(groups), self.branch_direct_group_size):
+                        end = begin + self.branch_direct_group_size
+                        intents.extend(self.transport.direct_owner_branches(
+                            groups[begin:end], tables[begin:end], self.max_context,
+                        ))
+                else:
+                    intents = self.transport.packed_owner_branches(
+                        groups, tables, scratch_tables, self.max_context,
+                        owner_limit=self.branch_owner_capacity, shared_prefix=shared_prefix,
                     )
-                    for k in depths
-                )
+            elif self.branch_draft_lengths:
+                (request,) = requests
+                branches = self._branch_candidates(request)
                 if scratch_tables and len(branches) > 1:
                     verify = (
                         self.transport.stepwise_branch_transaction if self.branch_execution == "packed-stepwise"

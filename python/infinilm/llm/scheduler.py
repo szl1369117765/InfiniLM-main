@@ -68,10 +68,37 @@ class _SpeculativeCacheReservation:
         _, base, _, _, draft_count = self.rows[0]
         if not 2 <= len(ends) <= 3 or any(not base < end <= base + draft_count for end in ends):
             raise ValueError("packed NextN branch exceeds its verification reservation")
+        return self._allocate_branch_tables(ends)
+
+    def require_exclusive_branch_parents(self):
+        self._assert_active()
+        manager = self.ops._cache_manager
+        pages = [page for _, _, _, table, _ in self.rows for page in table]
+        if (self.submitted or self.ops._scheduler.enable_prefix_caching
+                or not manager.has_private_unpublished_pages(pages)):
+            raise RuntimeError("Shared-prefix verification requires exclusively leased parent pages")
+
+    def reserve_owner_branch_tables(self, ends_by_owner):
+        """Reserve all candidate pages together before any owner's Draft writes."""
+        self._assert_active()
+        if self.submitted or self.scratch_pages or len(self.rows) != len(ends_by_owner):
+            raise RuntimeError("Invalid multi-owner branch reservation")
+        for row, ends in zip(self.rows, ends_by_owner):
+            _, base, _, _, count = row
+            if not 1 <= len(ends) <= 3 or any(not base < end <= base + count for end in ends):
+                raise ValueError("Branch depth exceeds its owner's reservation")
+        tables = iter(self._allocate_branch_tables([end for ends in ends_by_owner for end in ends]))
+        return tuple(tuple(next(tables) for _ in ends) for ends in ends_by_owner)
+
+    def _allocate_branch_tables(self, ends):
         manager = self.ops._cache_manager
         page_size = manager.block_size
         counts = [(end + page_size - 1) // page_size for end in ends]
-        self.scratch_pages = manager.allocate_private_blocks(sum(counts))
+        required = sum(counts)
+        available = manager.get_total_usable_blocks()
+        if required > available:
+            raise RuntimeError(f"No available cache blocks for packed NextN branches: need {required}, have {available}")
+        self.scratch_pages = manager.allocate_private_blocks(required)
         tables = []
         offset = 0
         for count in counts:
@@ -541,6 +568,17 @@ class Scheduler:
                 continue
 
             if req.num_computed_tokens == 0:
+                if req.speculative_page_budget:
+                    # Reserve logical headroom before prefill gives this request
+                    # an owner and pages. Existing owners must be able to finish
+                    # together even if all of them reach their longest suffix.
+                    active_pages = sum(
+                        other.speculative_page_budget for other in self._active_requests.values()
+                        if other is not req and other.block_table
+                    )
+                    if active_pages + req.speculative_page_budget > self.cache_manager.num_blocks:
+                        deferred_requests.append(req)
+                        continue
                 if self.has_mamba_cache:
                     cached_block_table = []
                     num_local_computed_tokens = 0

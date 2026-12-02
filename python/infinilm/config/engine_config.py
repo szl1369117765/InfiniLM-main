@@ -14,8 +14,8 @@ class EngineConfig:
         draft_model_path: Optional Eagle/MTP draft model directory.
         num_draft_tokens: Number of draft tokens to verify per step.
         enable_deepseek_v4_mtp: Opt in to classic DeepSeek V4 NextN (C1-C3, K1-K3).
-        nextn_branch_draft_lengths: Ordered candidate depths for single-owner NextN.
-        nextn_branch_execution: Serial verification or packed verification on private cache pages.
+        nextn_branch_draft_lengths: Ordered candidate prefix depths for greedy NextN.
+        nextn_branch_execution: Single-owner serial or stepwise verification, or packed cross-owner verification.
         device: Device type string ('cpu', 'cuda', 'mlu', etc.).
         dtype: Data type string ('float16', 'bfloat16', 'float32').
         tensor_parallel_size: Number of devices for tensor parallelism.
@@ -120,7 +120,7 @@ class EngineConfig:
             if (
                 not self.enable_deepseek_v4_mtp
                 or (self.enable_graph and execution == "serial")
-                or self.max_batch_size != 1
+                or (self.max_batch_size != 1 and execution != "packed")
                 or not isinstance(lengths, (list, tuple))
                 or not lengths
                 or any(type(k) is not int or k not in (1, 2, 3) for k in lengths)
@@ -128,7 +128,7 @@ class EngineConfig:
                 or min(lengths) > self.num_draft_tokens
             ):
                 required_mode = (
-                    "serial branches require eager C1" if execution == "serial" else "packed branches require C1"
+                    "serial branches require eager C1" if execution == "serial" else "packed-stepwise branches require C1; packed branches support multiple owners"
                 )
                 raise ValueError(
                     f"classic NextN {required_mode} and distinct "

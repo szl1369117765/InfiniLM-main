@@ -155,6 +155,7 @@ class ModelRunner:
                 num_draft_tokens=config.num_draft_tokens,
                 branch_draft_lengths=config.nextn_branch_draft_lengths,
                 branch_execution=config.nextn_branch_execution,
+                branch_owner_capacity=config.max_batch_size,
                 allow_stochastic=not config.enable_graph,
             )
         elif config.draft_model_path is not None:

@@ -1469,8 +1469,8 @@ class _V4Transport:
 
     def _check_branch_trials(self, branches, block_table):
         table = tuple(block_table)
-        owner = self.owner
-        if self.transaction is not None or owner is None or not branches:
+        owner = branches[0].requests[0].owner if branches else None
+        if self.transaction is not None or owner not in self.states:
             raise ValueError("MTP branching requires one uncommitted owner")
         state = self.states[owner]
         proposal = state.proposal
@@ -1586,6 +1586,83 @@ class _V4Transport:
         winner = self._branch_winner(branches, table, predictions)
         with self._publishing(winner[0]):
             yield winner
+
+    def direct_owner_branches(self, groups, tables, max_context):
+        """Reuse verified direct Target HC only if each logical winner retains identical state."""
+        longest = []
+        for group, table in zip(groups, tables, strict=True):
+            self._check_branch_trials(group, table)
+            longest.append(max(group, key=lambda branch: len(branch.rows)).requests[0])
+        batch = GreedyVerifyBatch.pack(longest, max_context)
+        bindings = tables[0] if len(tables) == 1 else tables
+        with self.target_transaction(batch, bindings, graph_packed_direct_commit=True) as transaction:
+            if transaction.verify_hidden is None or transaction.omit_terminal:
+                raise RuntimeError("Direct branch verification requires retained HC for every submitted row")
+            full = batch.resolve(transaction.rows)
+            winners = []
+            for i, (group, table, decision) in enumerate(zip(groups, tables, full, strict=True)):
+                begin, end = batch.input_offsets[i:i + 2]
+                tokens = tuple(row.predicted_token for row in transaction.rows[begin:end])
+                _, winner = self._branch_winner(group, table, [tokens[:len(b.rows)] for b in group])
+                # A shorter candidate's bonus and a longer candidate's correction may
+                # name the same next anchor. Native repair consumes committed rows and anchor.
+                def retained(intent):
+                    return (intent.owner, intent.emitted_tokens, intent.retain_length, intent.terminal,
+                            intent.next_anchor, tuple((r.position, r.input_token) for r in intent.materialized_rows))
+                if retained(winner) != retained(decision):
+                    raise RuntimeError("Branch winner and direct Target state diverged")
+                winners.append(winner)
+            transaction.commit(full[0] if len(full) == 1 else full)
+        return tuple(winners)
+
+    def packed_owner_branches(self, groups, tables, scratch_tables, max_context, *, owner_limit, shared_prefix):
+        """Verify independent owners jointly, then publish exactly one winner per owner."""
+        parents = tuple(self._check_branch_trials(group, table)
+                        for group, table in zip(groups, tables, strict=True))
+        lanes = []
+        by_owner = [[] for _ in groups]
+        copies = []
+        # Round-robin candidates so capacity-bounded Target calls include different owners.
+        for depth_index in range(max(map(len, groups))):
+            for owner_index, group in enumerate(groups):
+                if depth_index >= len(group):
+                    continue
+                branch = group[depth_index]
+                parent = parents[owner_index]
+                if shared_prefix:
+                    if len(branch.rows) != max(len(candidate.rows) for candidate in group):
+                        continue
+                    table = parent
+                else:
+                    table = scratch_tables[owner_index][depth_index]
+                    pages = (branch.past_kv_lengths[0] + self.page_size - 1) // self.page_size
+                    copies.extend(zip(parent[:pages], table[:pages], strict=True))
+                lane_index = len(lanes)
+                lanes.append((replace(branch.requests[0], owner=f"branch-{lane_index}"), table))
+                by_owner[owner_index].append(lane_index)
+        if copies:
+            self.target.clone_v4_cache_pages(copies)
+        predictions = []
+        for start in range(0, len(lanes), owner_limit):
+            chunk = lanes[start:start + owner_limit]
+            requests, lane_tables = zip(*chunk)
+            packed = GreedyVerifyBatch.pack(requests, max_context)
+            tokens, _ = self._forward_packed(self.target, packed, lane_tables, rollback=True)
+            predictions.extend(tokens[begin:end] for begin, end in
+                               zip(packed.input_offsets, packed.input_offsets[1:]))
+        decisions = []
+        for group, table, indices in zip(groups, parents, by_owner, strict=True):
+            if shared_prefix:
+                (index,) = indices
+                # Every candidate is a prefix of this owner's same greedy chain.
+                rows = [predictions[index][:len(branch.rows)] for branch in group]
+            else:
+                rows = [predictions[index] for index in indices]
+            transaction, intent = self._branch_winner(group, table, rows)
+            with self._publishing(transaction):
+                transaction.commit(intent)
+            decisions.append(intent)
+        return tuple(decisions)
 
     def _clone_branch_prefixes(self, branches, table, scratch_tables):
         width = (branches[0].past_kv_lengths[0] + self.page_size - 1) // self.page_size
@@ -1910,7 +1987,7 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
         and config.tensor_parallel_size == 8
         and config.moe_ep_size == 1
         and config.block_size == 256
-        and config.nextn_branch_draft_lengths is None
+        and (config.nextn_branch_draft_lengths is None or config.nextn_branch_execution == "packed")
         and getattr(target_engine, "mtp_graph_packed_direct_commit_version", 0) == 1
         and getattr(target_engine, "deepseek_v4_raw_ring_rows", None) == (16, 256)
     )

@@ -143,10 +143,12 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
         reservation.mark_completed()
         self.assertFalse(reservation.permits_packed_direct_target(tables))
 
-    def make_engine(self, max_batch_size=1, num_draft_tokens=1, branch_lengths=None):
+    def make_engine(self, max_batch_size=1, num_draft_tokens=1, branch_lengths=None,
+                    branch_execution="serial", num_blocks=4, **engine_options):
         runner = self.runner(
-            self.target, self.transport, 1024, num_draft_tokens=num_draft_tokens,
-            branch_draft_lengths=branch_lengths,
+            self.target, self.transport, num_blocks * 256, num_draft_tokens=num_draft_tokens,
+            branch_draft_lengths=branch_lengths, branch_execution=branch_execution,
+            branch_owner_capacity=max_batch_size,
         )
 
         def execute_model(batch):
@@ -175,10 +177,10 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                     max_batch_size=max_batch_size,
                     num_draft_tokens=num_draft_tokens,
                     nextn_branch_draft_lengths=branch_lengths,
-                    num_blocks=4,
+                    nextn_branch_execution=branch_execution, num_blocks=num_blocks,
                     attn_backend="paged-attn",
                     enable_prefix_caching=False,
-                    enable_deepseek_v4_mtp=True,
+                    enable_deepseek_v4_mtp=True, **engine_options,
                 )
             )
 
@@ -409,6 +411,310 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                     self.engine.step()
                 self.assertFalse(self.transport.states)
                 self.assert_usable_pages(4)
+
+    def test_packed_owner_winners_eos_and_inflight_cancel_are_isolated(self):
+        class Hidden:
+            def narrow(self, axis, start, length):
+                return self
+
+        hidden = (Hidden(),)
+        for shared in (False, True):
+            with self.subTest(shared=shared), patch.dict(
+                os.environ, {"INFINILM_MTP_SHARE_BRANCH_PREFIX": str(int(shared))}
+            ):
+                self.transport = self.native_transport._V4Transport(self.target, object(), None, 256)
+                self.engine = self.make_engine(3, 3, (1, 2, 3), "packed", 24)
+                left = self.enqueue("left", budget=6)
+                right = self.enqueue("right", budget=7, stop_token_ids=[43])
+                cancel = self.enqueue("cancel", budget=7)
+                requests = (left, right, cancel)
+                anchors = (11, 41, 81)
+                parent_by_anchor = {}
+                scratch_sources = {}
+                submitted = []
+                winners = []
+                select = self.transport._branch_winner
+
+                def prefill(owners, _model_input):
+                    self.assertEqual(tuple(owners), tuple(req.request_id for req in requests))
+                    for req, anchor in zip(requests, anchors, strict=True):
+                        parent_by_anchor[anchor] = req.block_table[0]
+                        self.transport.states[req.request_id] = self.native_transport._DraftState(
+                            hidden, anchor, req.get_prompt_length()
+                        )
+                    return anchors
+
+                def forward(engine, tokens, start, table, **options):
+                    return tuple(90 if engine is self.target and token == 11 else token + 1 for token in tokens), hidden
+
+                def clone(copies):
+                    destinations = [dst for _, dst in copies]
+                    self.assertEqual(len(destinations), len(set(destinations)))
+                    self.assertTrue(set(destinations).isdisjoint(parent_by_anchor.values()))
+                    scratch_sources.update({dst: src for src, dst in copies})
+
+                def verify(engine, batch, tables, *, rollback):
+                    self.assertTrue(rollback)
+                    submitted.append(tuple(req.anchor for req in batch.requests))
+                    for req, table in zip(batch.requests, tables, strict=True):
+                        if req.anchor in parent_by_anchor:
+                            parent = table[0] if shared else scratch_sources[table[0]]
+                            self.assertEqual(parent, parent_by_anchor[req.anchor])
+                    if len(submitted) == 1:
+                        cancel.abort()
+                    return tuple(90 if token == 11 else token + 1 for token in batch.input_ids), ()
+
+                def observe_winner(group, table, rows):
+                    tx, decision = select(group, table, rows)
+                    winners.append((decision.owner, len(tx.batch.requests[0].draft_tokens)))
+                    return tx, decision
+
+                with (
+                    patch.object(self.transport, "prefill_many", prefill),
+                    patch.object(self.transport, "_forward", forward),
+                    patch.object(self.transport, "_forward_packed", verify),
+                    patch.object(self.transport, "_branch_winner", observe_winner),
+                    patch.object(self.target, "clone_v4_cache_pages", clone, create=True),
+                ):
+                    self.assertTrue(self.engine.step())
+                    self.assertTrue(self.engine.step())
+                    self.assertTrue(any(len(set(lanes)) >= 2 for lanes in submitted))
+                    self.assertEqual(winners[:2], [("left", 1), ("right", 2)])
+                    self.assertEqual(list(left.generated_token_ids), [11, 90])
+                    self.assertEqual(list(right.generated_token_ids), [41, 42, 43])
+                    self.assertEqual(list(cancel.generated_token_ids), [81])
+                    self.assertTrue(cancel.is_aborted())
+                    self.assertEqual(set(self.transport.states), {"left"})
+                    self.assertEqual(bool(scratch_sources), not shared)
+                    for _ in range(5):
+                        if left.is_finished():
+                            break
+                        self.engine.step()
+                    self.assertEqual(list(left.generated_token_ids), [11, 90, 91, 92, 93, 94])
+                self.assertFalse(self.transport.states)
+                self.assert_usable_pages(24)
+
+    def test_direct_owner_branch_checks_all_winners_before_batch_commit(self):
+        from dataclasses import replace
+        from infinilm.llm.model_runner.deepseek_v4_mtp_verify import (
+            GreedyVerifyBatch, GreedyVerifyRequest,
+        )
+
+        transport = self.native_transport._V4Transport(self.target, object(), None, 256)
+        select = transport._branch_winner
+        groups = []
+        tables = [(0,), (1,)]
+        for owner, anchor, table in zip(("left", "right"), (11, 41), tables):
+            tokens = (anchor + 1, anchor + 2, anchor + 3)
+            state = self.native_transport._DraftState((), anchor, 8, tokens, table)
+            transport.states[owner] = state
+            req = GreedyVerifyRequest(owner, 8, 12, anchor, tokens, frozenset())
+            groups.append(tuple(GreedyVerifyBatch.pack((replace(req, draft_tokens=tokens[:k]),), 256)
+                                for k in (1, 2, 3)))
+
+        for corrupt in (False, True):
+            with self.subTest(corrupt=corrupt):
+                publications = []
+
+                @contextmanager
+                def direct(batch, bindings, **mode):
+                    self.assertEqual(bindings, tables)
+                    self.assertEqual(mode, {"graph_packed_direct_commit": True})
+                    rows = tuple(self.verify_row(row, 90 if row.input_token == 12 else row.input_token + 1)
+                                 for row in batch.rows)
+                    yield SimpleNamespace(rows=rows, omit_terminal=False, verify_hidden=object(),
+                                          commit=publications.append)
+
+                def winner(group, table, preds):
+                    tx, intent = select(group, table, preds)
+                    if corrupt and intent.owner == "right":
+                        intent = replace(intent, next_anchor=73)
+                    return tx, intent
+
+                with patch.object(transport, "target_transaction", direct), patch.object(transport, "_branch_winner", winner):
+                    if corrupt:
+                        with self.assertRaisesRegex(RuntimeError, "winner and direct Target state diverged"):
+                            transport.direct_owner_branches(groups, tables, 256)
+                        self.assertEqual(publications, [])
+                    else:
+                        intents = transport.direct_owner_branches(groups, tables, 256)
+                        self.assertEqual([i.next_anchor for i in intents], [90, 45])
+                        self.assertEqual([i.emitted_tokens for i in intents], [(11, 12), (41, 42, 43, 44)])
+                        self.assertEqual(len(publications), 1)
+                        self.assertEqual([i.owner for i in publications[0]], ["left", "right"])
+
+    def test_direct_graph_groups_share_one_publication_and_quarantine_failed_batch(self):
+        options = {
+            "INFINILM_MTP_GRAPH_C8": "1", "INFINILM_MTP_GRAPH_C3_DRAFT_PACKED": "1",
+            "INFINILM_MTP_SHARE_BRANCH_PREFIX": "1",
+            "INFINILM_MTP_BRANCH_DIRECT_GRAPH": "1", "INFINILM_MTP_BRANCH_DIRECT_GROUP_SIZE": "3",
+        }
+        owners = [str(i) for i in range(8)]
+        chunks = [owners[:3], owners[3:6], owners[6:]]
+        for failure in (None, "draft", "target"):
+            with self.subTest(failure=failure), patch.dict(os.environ, options):
+                tr = self.transport = NativeTransport()
+                tr.page_size = 256
+                tr.graph_packed_draft = tr.batched_draft = True
+                tr.terminal_tail_trim = False
+                tr.graph_packed_direct_enabled = lambda: True
+                self.engine = self.make_engine(8, 3, (1, 2, 3), "packed", 24,
+                                               enable_graph=True, device="hygon")
+                reqs = [
+                    self.llm.InferenceRequest(
+                        owner, prompt_token_ids=[7] * 255,
+                        sampling_params=self.llm.SamplingParams(max_tokens=5),
+                    ) for owner in owners
+                ]
+                for req in reqs:
+                    self.engine.add_request(req)
+                self.assertTrue(self.engine.step())
+                original = [tuple(req.block_table) for req in reqs]
+                calls = {"draft": [], "target": []}
+
+                def group_call(stage, group):
+                    calls[stage].append(group)
+                    if failure == stage and len(calls[stage]) == 2:
+                        raise RuntimeError(f"{stage} group failed")
+
+                def propose(requests, tables, counts, **options):
+                    group_call("draft", [req.owner for req in requests])
+                    return [tuple(range(req.anchor + 1, req.anchor + count + 1))
+                            for req, count in zip(requests, counts, strict=True)]
+
+                def direct(groups, tables, max_context):
+                    group_call("target", [group[0].requests[0].owner for group in groups])
+                    intents = []
+                    for group in groups:
+                        deepest = max(group, key=lambda trial: len(trial.rows))
+                        rows = tuple(self.verify_row(row, row.input_token + 1) for row in deepest.rows)
+                        intents.extend(deepest.resolve(rows))
+                    return intents
+
+                tr.propose_batched = propose
+                tr.direct_owner_branches = direct
+                scheduler = self.engine.scheduler
+                ops = scheduler.speculative_cache_ops
+                if failure is None:
+                    self.assertTrue(self.engine.step())
+                    self.assertEqual(calls, {"draft": chunks, "target": chunks})
+                    self.assertTrue(all(req.is_finished() for req in reqs))
+                    for req in reqs:
+                        self.assertEqual(list(req.generated_token_ids), [71, 72, 73, 74, 75])
+                    ops.assert_idle()
+                    self.assert_usable_pages(24)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, f"{failure} group failed"):
+                        self.engine.step()
+                    self.assertEqual(calls["draft"], chunks if failure == "target" else chunks[:2])
+                    self.assertEqual(calls["target"], chunks[:2] if failure == "target" else [])
+                    self.assertTrue(scheduler._completion_failed)
+                    self.assertTrue(ops._pending.submitted)
+                    self.assertFalse(ops._pending.completed)
+                    for req, parent in zip(reqs, original, strict=True):
+                        self.assertEqual(list(req.generated_token_ids), [71])
+                        self.assertEqual(tuple(req.block_table), parent)
+                    leased = {page for _, _, _, table, _ in ops._pending.rows for page in table}
+                    self.assertEqual(len(leased), 16)
+                    self.assertEqual(leased, scheduler.cache_manager.used_block_ids)
+                    self.assert_usable_pages(8)
+                    with self.assertRaises(RuntimeError):
+                        self.engine.step()
+                    self.assertEqual(leased, scheduler.cache_manager.used_block_ids)
+
+    def test_packed_low_memory_admission_runs_all_owners_without_poisoning_engine(self):
+        class Hidden:
+            def narrow(self, axis, start, length):
+                return self
+
+        hidden = (Hidden(),)
+        for shared, prompt, expected_batches, needed in (
+            (False, 255, [("left",), ("right",)], 8),
+            (True, 512, [("left", "right")], 3),
+        ):
+            with self.subTest(shared=shared), patch.dict(
+                os.environ, {"INFINILM_MTP_SHARE_BRANCH_PREFIX": str(int(shared)),
+                             "INFINILM_MTP_BRANCH_DIRECT_GRAPH": "0"}
+            ):
+                self.transport = self.native_transport._V4Transport(self.target, object(), None, 256)
+                self.engine = self.make_engine(2, 3, (1, 2, 3), "packed", 8)
+                requests = {
+                    owner: self.llm.InferenceRequest(
+                        owner, prompt_token_ids=[7] * prompt,
+                        sampling_params=self.llm.SamplingParams(max_tokens=8),
+                    ) for owner in ("left", "right")
+                }
+                for req in requests.values():
+                    self.engine.add_request(req)
+                    self.assertEqual(req.speculative_page_budget, needed)
+
+                anchors = {"left": 71, "right": 91}
+                batches = []
+
+                def prefill(owners, model_input):
+                    batches.append(tuple(owners))
+                    for owner in owners:
+                        self.transport.states[owner] = self.native_transport._DraftState(
+                            hidden, anchors[owner], prompt
+                        )
+                    return [anchors[o] for o in owners]
+
+                def forward(engine, tokens, start, table, **options):
+                    return tuple(token + 1 for token in tokens), hidden
+
+                def verify(engine, batch, tables, *, rollback):
+                    return tuple(token + 1 for token in batch.input_ids), ()
+
+                with (
+                    patch.object(self.transport, "prefill_many", prefill),
+                    patch.object(self.transport, "prefill", lambda o, m: prefill((o,), m)[0]),
+                    patch.object(self.transport, "_forward", forward),
+                    patch.object(self.transport, "_forward_packed", verify),
+                    patch.object(self.target, "clone_v4_cache_pages", return_value=None, create=True),
+                ):
+                    for _ in range(12):
+                        if all(req.is_finished() for req in requests.values()):
+                            break
+                        self.assertTrue(self.engine.step())
+                self.assertEqual(batches, expected_batches)
+                for owner, req in requests.items():
+                    self.assertTrue(req.is_finished())
+                    self.assertEqual(list(req.generated_token_ids), list(range(anchors[owner], anchors[owner] + 8)))
+                self.assertFalse(self.engine.model_runner.deepseek_v4_mtp_runner.failed)
+                self.engine.scheduler.speculative_cache_ops.assert_idle()
+                self.assertFalse(self.transport.states)
+                self.assert_usable_pages(8)
+
+    def test_owner_scratch_oom_releases_unsubmitted_reservation(self):
+        self.transport.page_size = 256
+        self.engine = self.make_engine(2, 3, (1, 2, 3), "packed", 16)
+        reqs = [
+            self.llm.InferenceRequest(owner, prompt_token_ids=[7] * 255,
+                                      sampling_params=self.llm.SamplingParams(max_tokens=8))
+            for owner in ("left", "right")
+        ]
+        for req in reqs:
+            self.engine.add_request(req)
+        self.assertTrue(self.engine.step())
+        before = [tuple(req.block_table) for req in reqs]
+        scheduler = self.engine.scheduler
+        occupied = scheduler.cache_manager.allocate_private_blocks(8)
+        ops = scheduler.speculative_cache_ops
+        candidates = [dict(req=req, base_len=req.get_total_length(), draft_count=3) for req in reqs]
+        with self.assertRaisesRegex(RuntimeError, "No available cache blocks"):
+            with ops.verify_batch(candidates) as reservation:
+                for req, _, original, provisional, _ in reservation.rows:
+                    self.assertEqual(len(original), 1)
+                    self.assertEqual(len(provisional), 2)
+                reservation.reserve_owner_branch_tables(((257, 258, 259), (257, 258, 259)))
+        ops.assert_idle()
+        self.assertEqual(before, [tuple(req.block_table) for req in reqs])
+        self.assert_usable_pages(6)
+        for req in reqs:
+            req.abort()
+        self.engine.step()
+        scheduler.cache_manager.release_private_blocks(occupied)
+        self.assert_usable_pages(16)
 
     def test_classic_serial_branch_configuration_rejects_unsupported_modes(self):
         configure = self.llm.EngineConfig
