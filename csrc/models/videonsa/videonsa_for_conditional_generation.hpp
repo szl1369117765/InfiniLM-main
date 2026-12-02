@@ -42,7 +42,8 @@ protected:
                             const Input *decode_input = nullptr) const;
     void mark_decode_graph_submitted() const;
     // Owner-worker-only plans; decode separates full and incremental compression.
-    mutable std::shared_ptr<RequestGraphPlan> prefill_graph_;
+    // Keep one short and one long Prefill plan on the owner stream.
+    mutable std::array<std::shared_ptr<RequestGraphPlan>, 2> prefill_graphs_;
     mutable std::array<std::shared_ptr<RequestGraphPlan>, 2> decode_graphs_;
     std::shared_ptr<VideoNSATextModel> model_;
     std::shared_ptr<VideoNSAVisionModel> visual_;

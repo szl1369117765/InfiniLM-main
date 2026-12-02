@@ -203,7 +203,8 @@ VideoNSAForConditionalGeneration::Output VideoNSAForConditionalGeneration::run_c
     const auto incremental = std::count_if(bindings.begin(), bindings.end(),
                                            [](const auto &entry) { return std::get<1>(entry); });
     const bool last_only = decode && static_cast<size_t>(incremental) == bindings.size();
-    auto &slot = decode ? decode_graphs_[last_only ? 1 : 0] : prefill_graph_;
+    auto &slot = decode ? decode_graphs_[last_only ? 1 : 0]
+                        : prefill_graphs_[embeds->size(1) < 1024 ? 0 : 1];
     const bool hit = slot && slot->compression == bindings && slot->matches(embeds, positions, ctx);
     if (!hit) {
         slot.reset();  // bounded owner-stream plans, no stale backing reuse.
@@ -388,7 +389,7 @@ infinilm::InfinilmModel::Output VideoNSAForConditionalGeneration::forward(
         if (reuse && std::string_view(reuse) == "1" && proof && proof->request_graph
             && !proof->one_tail && proof->owner.rows.size() == 1
             && proof->owner.rows.front().past == 0 && inputs_embeds->ndim() == 3
-            && inputs_embeds->size(0) == 1 && inputs_embeds->size(1) >= 1024
+            && inputs_embeds->size(0) == 1 && inputs_embeds->size(1) > 0
             && inputs_embeds->size(1) <= 4096
             && forward_context.mm_metadata.visual_token_ranges
             && !forward_context.mm_metadata.visual_token_ranges->empty()
@@ -442,8 +443,10 @@ void VideoNSAForConditionalGeneration::finish_paged_owner(bool completed) const 
 void VideoNSAForConditionalGeneration::invalidate_paged_owner() const noexcept {
     // Failure/teardown invalidates reuse immediately, but does not release
     // the recorded backing before the owner worker's drain.
-    if (prefill_graph_) {
-        prefill_graph_->valid = false;
+    for (const auto &plan : prefill_graphs_) {
+        if (plan) {
+            plan->valid = false;
+        }
     }
     for (const auto &plan : decode_graphs_) {
         if (plan) {
@@ -470,7 +473,9 @@ void VideoNSAForConditionalGeneration::reset_cache(
     const engine::distributed::RankInfo &rank) {
     cache::validate_backend_cache_config(cache_config, attention_backend);
     // This runs on the worker after its existing owner drain.
-    prefill_graph_.reset();
+    for (auto &plan : prefill_graphs_) {
+        plan.reset();
+    }
     for (auto &plan : decode_graphs_) {
         plan.reset();
     }

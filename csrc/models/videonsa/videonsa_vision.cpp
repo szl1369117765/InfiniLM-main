@@ -1,5 +1,7 @@
 #include "videonsa_vision.hpp"
 #include "videonsa_precision.hpp"
+#include "videonsa_precision_profile.hpp"
+#include "../../layers/mlp/fused_activation.hpp"
 #include "../../execution/tensor_expressions.hpp"
 #include "../../layers/linear/dense.hpp"
 #include "../../weights/weights.hpp"
@@ -132,6 +134,8 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
     auto hidden = const_cast<infinilm::runtime::Tensor &>(hidden_states);
     auto qkv = precise_biased_linear(runtime, *qkv_, hidden)->view({seq_len, 3, num_heads_, head_dim_});
 
+    const bool frozen_precision = uses_frozen_precision_profile();
+    const float gemm_scale = frozen_precision ? 1.0f / std::sqrt(static_cast<float>(head_dim_)) : 1.0f;
     if (rotary) {
         const auto heads_shape = infinilm::runtime::Shape{seq_len, num_heads_, head_dim_};
         const auto projection = [&](size_t index) {
@@ -167,9 +171,11 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
         infinilm::execution::submit<infini::ops::Gemm>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Gemm::DefaultConfig(runtime.device().type()), q_flat, key_transposed,
-            std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0f},
+            std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{gemm_scale},
             std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn);
-        scale_vision_scores(runtime, attn, head_dim_);
+        if (!frozen_precision) {
+            scale_vision_scores(runtime, attn, head_dim_);
+        }
         INFINILM_TRACE_OP(Gemm, attn);
         infinilm::execution::submit<infini::ops::Softmax>(
             runtime, infini::ops::Softmax::DefaultConfig(runtime.device().type()), attn, std::int64_t{-1}, std::optional<infini::ops::DataType>{}, attn);
@@ -216,9 +222,11 @@ infinilm::runtime::Tensor VideoNSAVisionAttention::forward(infinilm::runtime::Ru
             infinilm::execution::submit<infini::ops::Gemm>(
                 runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
                 infini::ops::Gemm::DefaultConfig(runtime.device().type()), q_flat, key_transposed,
-                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{1.0f},
+                std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{gemm_scale},
                 std::optional<float>{0.0f}, std::optional<int>{}, std::optional<int>{}, attn);
-            scale_vision_scores(runtime, attn, head_dim_);
+            if (!frozen_precision) {
+                scale_vision_scores(runtime, attn, head_dim_);
+            }
             INFINILM_TRACE_OP(Gemm, attn);
             infinilm::execution::submit<infini::ops::Softmax>(
                 runtime, infini::ops::Softmax::DefaultConfig(runtime.device().type()), attn, std::int64_t{-1}, std::optional<infini::ops::DataType>{}, attn);
@@ -283,14 +291,18 @@ infinilm::runtime::Tensor VideoNSAVisionMLP::forward(infinilm::runtime::Runtime 
     auto gate = precise_biased_linear(runtime, *gate_proj_, hidden);
     auto up = precise_biased_linear(runtime, *up_proj_, hidden);
     auto x = infinilm::runtime::Tensor::empty(runtime, up->shape(), up->dtype());
-    // The checkpoint's eager SwiGLU materializes SiLU in model dtype.
-    const auto device = runtime.device().type();
-    infinilm::execution::submit<infini::ops::Silu>(runtime,
-        infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Silu::DefaultConfig(device),
-        gate, x);
-    infinilm::execution::submit<infini::ops::Mul>(runtime,
-        infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Mul::DefaultConfig(device),
-        x, up, x);
+    if (uses_frozen_precision_profile()) {
+        infinilm::layers::mlp::branch_activation_into(runtime, x, up, gate);
+    } else {
+        // The checkpoint's eager SwiGLU materializes SiLU in model dtype.
+        const auto device = runtime.device().type();
+        infinilm::execution::submit<infini::ops::Silu>(runtime,
+            infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Silu::DefaultConfig(device),
+            gate, x);
+        infinilm::execution::submit<infini::ops::Mul>(runtime,
+            infinilm::execution::RecordingPolicy::DeviceOnly, infini::ops::Mul::DefaultConfig(device),
+            x, up, x);
+    }
     return precise_biased_linear(runtime, *down_proj_, x);
 }
 
@@ -512,7 +524,8 @@ infinilm::runtime::Tensor VideoNSAVisionModel::forward(infinilm::runtime::Runtim
     }
     hidden_states = gather_rows_(runtime, hidden_states, window_meta.patch_order);
     std::optional<VisionRotaryEmbeddings> rotary;
-    if (!infini::ops::Mrope::active_implementation_indices(runtime.device().type()).empty()) {
+    if (!uses_frozen_precision_profile()
+        && !infini::ops::Mrope::active_implementation_indices(runtime.device().type()).empty()) {
         const auto vision_head_dim = hidden_size_ / num_heads_;
         if (vision_head_dim % 4 != 0 || window_meta.patch_order.empty()) {
             throw std::invalid_argument("VideoNSA vision requires nonempty 2D rotary geometry");

@@ -1,5 +1,6 @@
 #include "videonsa_attention.hpp"
 #include "videonsa_precision.hpp"
+#include "videonsa_precision_profile.hpp"
 #include "../../execution/paged_cache_checks.hpp"
 #include "../../execution/submit.hpp"
 #include "../../execution/tensor_expressions.hpp"
@@ -336,7 +337,7 @@ VideoNSAAttention::VideoNSAAttention(infinilm::runtime::Runtime &runtime,
         const size_t total_num_heads = model_config->get<size_t>("num_attention_heads");
         total_num_attention_heads_ = total_num_heads;
         tp_rank_ = static_cast<size_t>(rank.tp_rank);
-        upstream_paged_attention_ = runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+        upstream_paged_attention_ = !uses_frozen_precision_profile() && runtime.device().type() == infinilm::runtime::Device::Type::kHygon
             && rank.tp_size == 1 && total_num_heads == 28 && num_key_value_heads_ == 4
             && head_dim_ == 128
             && (dtype == DataType::kBFloat16 || dtype == DataType::kFloat16)
