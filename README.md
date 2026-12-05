@@ -69,6 +69,9 @@ LM 不隐式构建依赖栈，也不安装 Core 的独立 Python runtime。
     返回的引擎 Tensor 是保有存储的可变借用视图；下一次 forward 复用缓冲区前，
     调用方应读完或复制输出。模型、后端、并行及 graph 组合以实际支持边界为准。
 
+    双卡张量并行的 Eager Row 批量计划支持一次提交 1、2 或 4 项独立线性层任务。
+    配置 xmake 时加上 `--row-batch-plan=y`，并使用提供 `infinicclAllReduceBatch` 的 InfiniCCL。
+
   - 单次推理测试
     - llama示例
     ```bash
