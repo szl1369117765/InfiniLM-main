@@ -21,8 +21,10 @@ public:
     StreamNotification(Device device, std::uintptr_t producer,
                        std::uintptr_t consumer, unsigned int event_flags,
                        py::object producer_owner, py::object consumer_owner,
-                       bool fixed_context)
+                       bool fixed_context, bool reuse_event)
         : owner_(std::this_thread::get_id()), fixed_context_(fixed_context),
+          reuse_policy_(reuse_event ? EventTransaction::Reuse::Persistent
+                                    : EventTransaction::Reuse::PerTransaction),
           producer_owner_(std::move(producer_owner)),
           consumer_owner_(std::move(consumer_owner)) {
         if (producer_owner_.is_none() || consumer_owner_.is_none())
@@ -33,7 +35,7 @@ public:
         auto transaction = std::make_unique<EventTransaction>(
             runtime, reinterpret_cast<infini::rt::runtime::Stream>(producer),
             reinterpret_cast<infini::rt::runtime::Stream>(consumer),
-            event_flags, EventTransaction::Reuse::Persistent);
+            event_flags, reuse_policy_);
         // create() restores the prior RT/device selection. Explicit fixed
         // binding selects both backend and ordinal once, after construction.
         if (fixed_context_) runtime->activate();
@@ -59,6 +61,10 @@ public:
         auto &transaction = live();
         return fixed_context_ ? transaction.submit_on_current_device()
                               : transaction.submit();
+    }
+
+    bool reuse_event() const noexcept {
+        return reuse_policy_ == EventTransaction::Reuse::Persistent;
     }
 
     // Bind once for repeated calls. The builtin owns this Python instance;
@@ -156,6 +162,7 @@ private:
 
     const std::thread::id owner_;
     const bool fixed_context_;
+    const EventTransaction::Reuse reuse_policy_;
     py::object producer_owner_, consumer_owner_;
     std::unique_ptr<EventTransaction> transaction_;
 };
@@ -171,7 +178,9 @@ the native handles alive. event_flags uses the actual selected backend ABI.
 The generic default restores the prior device for each submission. Explicit
 fixed_context binding selects device once; the caller must retain that backend
 and ordinal for each submit. A successful submit records, queries once, and
-enqueues exactly one wait, including when ready. Complete before reuse.
+enqueues exactly one wait, including when ready. With reuse_event=False each
+submit creates an event before recording and destroys it after enqueuing the
+wait. Complete before submitting the next transaction in either mode.
 
 submit is a short asynchronous native call retaining the Python GIL. complete,
 close and native cleanup release the GIL while waiting. Explicitly close on the
@@ -180,11 +189,12 @@ the EventTransaction fail-stop contract. A saved submit method rejects use after
 close; an already closed object can be garbage-collected on another thread.
 )doc")
         .def(py::init<Device, std::uintptr_t, std::uintptr_t, unsigned int,
-                      py::object, py::object, bool>(),
+                      py::object, py::object, bool, bool>(),
              py::arg("device"), py::arg("producer"), py::arg("consumer"),
              py::arg("event_flags"), py::arg("producer_owner"),
              py::arg("consumer_owner"), py::kw_only(),
-             py::arg("fixed_context") = false)
+             py::arg("fixed_context") = false, py::arg("reuse_event") = true)
+        .def_property_readonly("reuse_event", &StreamNotification::reuse_event)
         .def("submit", &StreamNotification::submit)
         .def("bind_submit", &StreamNotification::bind_submit,
              "Return an owning no-argument native callback for repeated submit calls.")
