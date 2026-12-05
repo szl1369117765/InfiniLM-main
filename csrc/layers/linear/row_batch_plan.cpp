@@ -82,8 +82,8 @@ RowBatchPlan::RowBatchPlan(std::shared_ptr<Runtime> runtime, Layers layers,
     }
     check_context();
     const auto k = layers_.size();
-    if ((k != 1 && k != 4) || input_layouts.size() != k) {
-        throw std::invalid_argument("RowBatchPlan requires K1/K4 input layouts");
+    if ((k != 1 && k != 2 && k != 4) || input_layouts.size() != k) {
+        throw std::invalid_argument("RowBatchPlan requires K1/K2/K4 input layouts");
     }
     // Validate every task before allocation or submission begins.
     for (size_t i = 0; i < k; ++i) {
