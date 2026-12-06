@@ -274,6 +274,21 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
         self.assertTrue(survivor.is_finished())
         self.assert_usable_pages(4)
 
+    def test_mtp_decoder_reuses_single_token_pieces_and_preserves_pending_suffix(self):
+        calls = []
+
+        def decode(tokens):
+            calls.append(tuple(tokens))
+            return "\ufffd" if tokens == [71] else "完整"
+
+        self.tokenizer.decode = decode
+        for _ in range(2):
+            self.assertEqual(self.engine._decode_generated_piece([71]), "\ufffd")
+            self.assertEqual(self.engine._decode_generated_piece([71, 72]), "完整")
+        self.assertEqual(calls, [(71,), (71, 72), (71, 72)])
+        self.tokenizer.decode = lambda tokens: "替换"
+        self.assertEqual(self.engine._decode_generated_piece([71]), "替换")
+
     def test_text_stop_masks_a_cross_token_marker_and_retires_cross_page_suffix(self):
         self.engine = self.make_engine(max_batch_size=2, num_draft_tokens=3)
         stopped = self.llm.InferenceRequest(

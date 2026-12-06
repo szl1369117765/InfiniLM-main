@@ -141,6 +141,8 @@ class LLMEngine:
         # Initialize processor
         self.processor = self.model_runner.processor
         self.tokenizer = self.processor.get_tokenizer()
+        self._piece_decoder = None
+        self._token_pieces = {}
 
         # Initialize KV cache based on cache type
         if config.cache_type == "static":
@@ -444,9 +446,7 @@ class LLMEngine:
         finalize_abort: bool = False,
     ) -> None:
         """Apply sampled tokens and publish their target-model KV boundary."""
-        sampled_token_ids = self._validate_sampled_token_ids(
-            requests, sampled_token_ids
-        )
+        # _step has already validated and frozen every output row.
         for req, token_ids in zip(requests, sampled_token_ids):
             # A chunked prefill step computes prompt tokens only;
             # its sampled row predicts a mid-prompt position and is
@@ -495,7 +495,7 @@ class LLMEngine:
                     pending_tokens = list(
                         req.generated_token_ids[req._token_decode_offset :]
                     ) + [token_id]
-                delta = self.tokenizer.decode(pending_tokens)
+                delta = self._decode_generated_piece(pending_tokens)
                 holds_back = bool(delta) and delta.endswith("\ufffd")
 
                 # Token, text, finish reason, and output form one commit.
@@ -567,6 +567,22 @@ class LLMEngine:
         # owner retires all of its private KV, including any unissued suffix
         # verified by that step. Prefix caching is disabled for classic MTP.
         self.scheduler.complete_requests(requests)
+
+    def _decode_generated_piece(self, pending_tokens):
+        decoder = self.tokenizer.decode
+        if not self.config.enable_deepseek_v4_mtp or len(pending_tokens) != 1:
+            return decoder(pending_tokens)
+        if decoder != self._piece_decoder:
+            self._token_pieces.clear()
+            self._piece_decoder = decoder
+        token = pending_tokens[0]
+        piece = self._token_pieces.get(token)
+        if piece is None:
+            piece = decoder(pending_tokens)
+            if len(self._token_pieces) == 4096:
+                self._token_pieces.pop(next(iter(self._token_pieces)))
+            self._token_pieces[token] = piece
+        return piece
 
     def _check_request_finished(
         self, req: InferenceRequest, token_id: int, *, pending_text: str = ""
