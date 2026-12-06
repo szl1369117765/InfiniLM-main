@@ -494,54 +494,66 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                 self.assertFalse(self.transport.states)
                 self.assert_usable_pages(24)
 
-    def test_direct_owner_branch_checks_all_winners_before_batch_commit(self):
-        from dataclasses import replace
+    def test_direct_owner_prefix_resolution_matches_individual_branch_resolution(self):
         from infinilm.llm.model_runner.deepseek_v4_mtp_verify import (
-            GreedyVerifyBatch, GreedyVerifyRequest,
+            GreedyVerifyRequest, GreedyVerifyBatch,
         )
 
         transport = self.native_transport._V4Transport(self.target, object(), None, 256)
-        select = transport._branch_winner
-        groups = []
-        tables = [(0,), (1,)]
-        for owner, anchor, table in zip(("left", "right"), (11, 41), tables):
-            tokens = (anchor + 1, anchor + 2, anchor + 3)
-            state = self.native_transport._DraftState((), anchor, 8, tokens, table)
-            transport.states[owner] = state
-            req = GreedyVerifyRequest(owner, 8, 12, anchor, tokens, frozenset())
-            groups.append(tuple(GreedyVerifyBatch.pack((replace(req, draft_tokens=tokens[:k]),), 256)
-                                for k in (1, 2, 3)))
+        tables = ((0,), (1,))
+        for first_rejection in (0, 1, 2, None):
+            for stop in (frozenset(), frozenset({14, 44})):
+                with self.subTest(rejection=first_rejection, stop=stop):
+                    publications = []
+                    requests = []
+                    depths = ((2, 1, 3), (1, 3, 2))
+                    for owner, anchor, table in zip(("left", "right"), (11, 41), tables):
+                        tokens = (anchor + 1, anchor + 2, anchor + 3)
+                        transport.states[owner] = self.native_transport._DraftState(
+                            (), anchor, 8, tokens, table,
+                        )
+                        requests.append(GreedyVerifyRequest(owner, 8, 12, anchor, tokens, stop))
 
-        for corrupt in (False, True):
-            with self.subTest(corrupt=corrupt):
-                publications = []
+                    def prediction(row):
+                        return 90 if row.position - 8 == first_rejection else row.input_token + 1
 
-                @contextmanager
-                def direct(batch, bindings, **mode):
-                    self.assertEqual(bindings, tables)
-                    self.assertEqual(mode, {"graph_packed_direct_commit": True})
-                    rows = tuple(self.verify_row(row, 90 if row.input_token == 12 else row.input_token + 1)
-                                 for row in batch.rows)
-                    yield SimpleNamespace(rows=rows, omit_terminal=False, verify_hidden=object(),
-                                          commit=publications.append)
+                    @contextmanager
+                    def direct(batch, bindings, **mode):
+                        self.assertEqual(bindings, tables)
+                        self.assertEqual(mode, {"graph_packed_direct_commit": True})
+                        transaction = self.native_transport._TargetTransaction(
+                            transport, batch, bindings, tuple(prediction(row) for row in batch.rows),
+                            verify_hidden=object(),
+                        )
+                        transaction.commit = publications.append
+                        yield transaction
 
-                def winner(group, table, preds):
-                    tx, intent = select(group, table, preds)
-                    if corrupt and intent.owner == "right":
-                        intent = replace(intent, next_anchor=73)
-                    return tx, intent
-
-                with patch.object(transport, "target_transaction", direct), patch.object(transport, "_branch_winner", winner):
-                    if corrupt:
-                        with self.assertRaisesRegex(RuntimeError, "winner and direct Target state diverged"):
-                            transport.direct_owner_branches(groups, tables, 256)
-                        self.assertEqual(publications, [])
-                    else:
-                        intents = transport.direct_owner_branches(groups, tables, 256)
-                        self.assertEqual([i.next_anchor for i in intents], [90, 45])
-                        self.assertEqual([i.emitted_tokens for i in intents], [(11, 12), (41, 42, 43, 44)])
+                    with patch.object(transport, "target_transaction", direct):
+                        intents = transport.direct_owner_branches(requests, tables, 256, depths=depths)
                         self.assertEqual(len(publications), 1)
                         self.assertEqual([i.owner for i in publications[0]], ["left", "right"])
+                        self.assertRaises(
+                            ValueError, transport.direct_owner_branches, requests, tables, 256,
+                            depths=(depths[0], (1, 2)),
+                        )
+                        self.assertEqual(len(publications), 1)
+
+                    def retained(intent):
+                        return (intent.owner, intent.emitted_tokens, intent.retain_length,
+                                intent.terminal, intent.next_anchor, intent.next_anchor_kind,
+                                tuple((r.position, r.input_token) for r in intent.materialized_rows))
+
+                    for request, levels, actual in zip(requests, depths, intents, strict=True):
+                        from dataclasses import replace
+                        branches = tuple(GreedyVerifyBatch.pack((
+                            replace(request, draft_tokens=request.draft_tokens[:k]),
+                        ), 256) for k in levels)
+                        expected = max(
+                            (b.resolve(tuple(self.verify_row(row, prediction(row)) for row in b.rows))[0]
+                             for b in branches),
+                            key=lambda intent: len(intent.emitted_tokens),
+                        )
+                        self.assertEqual(retained(actual), retained(expected))
 
     def test_direct_graph_groups_share_one_publication_and_quarantine_failed_batch(self):
         options = {
@@ -582,14 +594,12 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                     return [tuple(range(req.anchor + 1, req.anchor + count + 1))
                             for req, count in zip(requests, counts, strict=True)]
 
-                def direct(groups, tables, max_context):
-                    group_call("target", [group[0].requests[0].owner for group in groups])
-                    intents = []
-                    for group in groups:
-                        deepest = max(group, key=lambda trial: len(trial.rows))
-                        rows = tuple(self.verify_row(row, row.input_token + 1) for row in deepest.rows)
-                        intents.extend(deepest.resolve(rows))
-                    return intents
+                def direct(requests, tables, max_context, *, depths):
+                    from infinilm.llm.model_runner.deepseek_v4_mtp_verify import GreedyVerifyBatch
+                    group_call("target", [request.owner for request in requests])
+                    batch = GreedyVerifyBatch.pack(requests, max_context)
+                    rows = tuple(self.verify_row(row, row.input_token + 1) for row in batch.rows)
+                    return batch.resolve(rows)
 
                 tr.propose_batched = propose
                 tr.direct_owner_branches = direct

@@ -203,12 +203,14 @@ class DeepSeekV4MTPRunner:
             )
         return replace(request, draft_tokens=proposals)
 
+    def _branch_depths(self, request):
+        return tuple(dict.fromkeys(min(k, len(request.draft_tokens)) for k in self.branch_draft_lengths))
+
     def _branch_candidates(self, request):
-        depths = dict.fromkeys(min(k, len(request.draft_tokens)) for k in self.branch_draft_lengths)
         return tuple(
             GreedyVerifyBatch.pack((replace(request, draft_tokens=request.draft_tokens[:k]),),
                                    self.max_context)
-            for k in depths
+            for k in self._branch_depths(request)
         )
 
     def _verify(self, cache_ops, candidates):
@@ -281,17 +283,19 @@ class DeepSeekV4MTPRunner:
                         self._propose(candidate, table) for candidate, table in zip(candidates, tables)
                     ]
             if grouped:
-                groups = tuple(self._branch_candidates(request) for request in requests)
                 if branch_direct:
+                    depths = tuple(self._branch_depths(request) for request in requests)
                     # Bound native Graph working memory without publishing partial
                     # request state. The reservation covers every group until commit.
                     intents = []
-                    for begin in range(0, len(groups), self.branch_direct_group_size):
+                    for begin in range(0, len(requests), self.branch_direct_group_size):
                         end = begin + self.branch_direct_group_size
                         intents.extend(self.transport.direct_owner_branches(
-                            groups[begin:end], tables[begin:end], self.max_context,
+                            requests[begin:end], tables[begin:end], self.max_context,
+                            depths=depths[begin:end],
                         ))
                 else:
+                    groups = tuple(self._branch_candidates(request) for request in requests)
                     intents = self.transport.packed_owner_branches(
                         groups, tables, scratch_tables, self.max_context,
                         owner_limit=self.branch_owner_capacity, shared_prefix=shared_prefix,

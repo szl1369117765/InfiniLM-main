@@ -148,17 +148,20 @@ class _TargetTransaction:
             kind,
         )
 
-    def commit(self, intent):
-        decisions = intent if isinstance(intent, tuple) else (intent,)
-        expected = (
-            self._resolved
-            if self.proposal_laws
-            else self.batch.resolve(
+    def resolve_greedy(self):
+        if self.proposal_laws:
+            raise ValueError("MTP greedy resolution requires unsampled Draft proposals")
+        if self._resolved is None:
+            self._resolved = self.batch.resolve(
                 self.rows,
                 omit_terminal=self.omit_terminal,
                 early_rejection=self.early_rejection,
             )
-        )
+        return self._resolved
+
+    def commit(self, intent):
+        decisions = intent if isinstance(intent, tuple) else (intent,)
+        expected = self._resolved if self.proposal_laws else self.resolve_greedy()
         if self.committed or decisions != expected:
             raise ValueError(
                 "MTP commit must match the current verify decision exactly once"
@@ -335,12 +338,17 @@ class _TargetTransaction:
         for index, (intent, table) in enumerate(
             zip(decisions, self.tables, strict=True)
         ):
-            tokens, start, hidden = self._retained_target(
-                intent, table, self.batch.input_offsets[index]
-            )
-            count = len(tokens)
+            begin = self.batch.input_offsets[index]
+            count = len(intent.materialized_rows)
+            if self.verify_hidden is None:
+                tokens, start, hidden = self._retained_target(intent, table, begin)
+                hidden_offset = 0
+            else:
+                tokens = intent.emitted_tokens[:count]
+                start = self.rows[begin].row.position
+                hidden, hidden_offset = self.verify_hidden, begin
             updates[intent.owner] = _DraftState(
-                _slice_hidden(hidden, count - 1, 1),
+                _slice_hidden(hidden, hidden_offset + count - 1, 1),
                 intent.next_anchor,
                 intent.retain_length,
             )
@@ -353,7 +361,7 @@ class _TargetTransaction:
             if inputs:
                 segments.append(
                     _DraftSegment(
-                        inputs, start, table, _slice_hidden(hidden, 0, len(inputs))
+                        inputs, start, table, _slice_hidden(hidden, hidden_offset, len(inputs))
                     )
                 )
                 seed_owners.append(intent.owner if seed_next else None)
@@ -1587,32 +1595,40 @@ class _V4Transport:
         with self._publishing(winner[0]):
             yield winner
 
-    def direct_owner_branches(self, groups, tables, max_context):
-        """Reuse verified direct Target HC only if each logical winner retains identical state."""
-        longest = []
-        for group, table in zip(groups, tables, strict=True):
-            self._check_branch_trials(group, table)
-            longest.append(max(group, key=lambda branch: len(branch.rows)).requests[0])
-        batch = GreedyVerifyBatch.pack(longest, max_context)
+    def direct_owner_branches(self, requests, tables, max_context, *, depths):
+        """Resolve ordered prefixes from one full Target verification per owner."""
+        for request, table, branch_depths in zip(requests, tables, depths, strict=True):
+            state = self.states.get(request.owner)
+            longest = len(request.draft_tokens)
+            if (
+                self.transaction is not None
+                or state is None
+                or state.proposal != request.draft_tokens
+                or state.proposal_table != table
+                or state.proposal_law is not None
+                or state.anchor != request.anchor
+                or state.position != request.start
+                or longest not in branch_depths
+                or any(not 1 <= depth <= longest for depth in branch_depths)
+            ):
+                raise ValueError("MTP direct branches require valid prefixes of the current owner proposal")
+
+        batch = GreedyVerifyBatch.pack(requests, max_context)
         bindings = tables[0] if len(tables) == 1 else tables
         with self.target_transaction(batch, bindings, graph_packed_direct_commit=True) as transaction:
             if transaction.verify_hidden is None or transaction.omit_terminal:
                 raise RuntimeError("Direct branch verification requires retained HC for every submitted row")
-            full = batch.resolve(transaction.rows)
+            full = transaction.resolve_greedy()
             winners = []
-            for i, (group, table, decision) in enumerate(zip(groups, tables, full, strict=True)):
-                begin, end = batch.input_offsets[i:i + 2]
-                tokens = tuple(row.predicted_token for row in transaction.rows[begin:end])
-                _, winner = self._branch_winner(group, table, [tokens[:len(b.rows)] for b in group])
-                # A shorter candidate's bonus and a longer candidate's correction may
-                # name the same next anchor. Native repair consumes committed rows and anchor.
-                def retained(intent):
-                    return (intent.owner, intent.emitted_tokens, intent.retain_length, intent.terminal,
-                            intent.next_anchor, tuple((r.position, r.input_token) for r in intent.materialized_rows))
-                if retained(winner) != retained(decision):
-                    raise RuntimeError("Branch winner and direct Target state diverged")
-                winners.append(winner)
-            transaction.commit(full[0] if len(full) == 1 else full)
+            for decision, branch_depths in zip(full, depths, strict=True):
+                # All branches share Target predictions. The first branch
+                # containing the accepted prefix ties the longest candidate.
+                accepted = len(decision.emitted_tokens) - 1
+                winner_depth = next(depth for depth in branch_depths if depth >= accepted)
+                if decision.next_anchor_kind == "correction" and winner_depth == accepted:
+                    decision = replace(decision, next_anchor_kind="bonus")
+                winners.append(decision)
+            transaction.commit(full)
         return tuple(winners)
 
     def packed_owner_branches(self, groups, tables, scratch_tables, max_context, *, owner_limit, shared_prefix):
