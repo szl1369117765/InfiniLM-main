@@ -584,6 +584,7 @@ class _V4Transport:
         self.eager_packed_direct_available = eager_packed_direct_available
         self.eager_c3_serial_prefill_available = eager_c3_serial_prefill_available
         self._eager_packed_direct_commit = False
+        self._packed_layouts = {}
         self.states = {}
         self.transaction = None
 
@@ -675,6 +676,26 @@ class _V4Transport:
             table[pos // self.page_size] * self.page_size + pos % self.page_size
             for pos in range(start, end)
         ]
+
+    def _packed_layout(self, tables, offsets):
+        # These CPU tensors describe the input layout. The native workers copy
+        # metadata before replay, so the same layout can serve later rounds.
+        key = (tables, tuple(offsets))
+        layout = self._packed_layouts.get(key)
+        if layout is None:
+            width = max(map(len, tables))
+            core = self.core
+            layout = (
+                core.from_list(list(offsets), dtype=core.int32),
+                core.from_list(
+                    [list(table) + [-1] * (width - len(table)) for table in tables],
+                    dtype=core.int32,
+                ),
+            )
+            if len(self._packed_layouts) == 32:
+                self._packed_layouts.pop(next(iter(self._packed_layouts)))
+            self._packed_layouts[key] = layout
+        return layout
 
     def _host_metadata_options(self):
         if self.shared_compression_plan:
@@ -877,8 +898,7 @@ class _V4Transport:
             )
         tokens, positions, past, total, slots = [], [], [], [], []
         offsets, cumulative = [0], [0]
-        tables = []
-        width = max(len(segment.table) for segment in segments)
+        tables = tuple(segment.table for segment in segments)
         for segment in segments:
             start, table = segment.start, segment.table
             end = start + len(segment.tokens)
@@ -889,9 +909,9 @@ class _V4Transport:
             total.append(end)
             offsets.append(len(tokens))
             cumulative.append(cumulative[-1] + end)
-            tables.append(list(table) + [-1] * (width - len(table)))
         if len(set(slots)) != len(slots):
             raise ValueError("MTP packed Draft has overlapping physical slots")
+        input_offsets, block_tables = self._packed_layout(tables, offsets)
         if worker_join:
             # The C3 optimizations join rank-local HC on the Draft worker.
             hidden_input = {
@@ -912,9 +932,9 @@ class _V4Transport:
             position_ids=core.from_list(positions, dtype=core.int64),
             past_kv_lengths=core.from_list(past, dtype=core.int32),
             total_kv_lengths=core.from_list(total, dtype=core.int32),
-            input_offsets=core.from_list(offsets, dtype=core.int32),
+            input_offsets=input_offsets,
             cu_seqlens=core.from_list(cumulative, dtype=core.int32),
-            block_tables=core.from_list(tables, dtype=core.int32),
+            block_tables=block_tables,
             slot_mapping=core.from_list(slots, dtype=core.int64),
             sample_all_positions=False,
             top_k=1,
@@ -941,7 +961,7 @@ class _V4Transport:
         graph_direct_commit=False,
         eager_direct_commit=False,
     ):
-        width = max(map(len, tables))
+        tables = tuple(map(tuple, tables))
         slots = []
         for table, start, end in zip(
             tables, batch.past_kv_lengths, batch.total_kv_lengths
@@ -949,6 +969,7 @@ class _V4Transport:
             slots.extend(self._slots(table, start, end))
         if len(set(slots)) != len(slots):
             raise ValueError("MTP packed verify has overlapping physical slots")
+        input_offsets, block_tables = self._packed_layout(tables, batch.input_offsets)
         core = self.core
         result = engine.forward_raw(
             input_ids=core.from_list([list(batch.input_ids)], dtype=core.int64),
@@ -959,12 +980,9 @@ class _V4Transport:
             total_kv_lengths=core.from_list(
                 list(batch.total_kv_lengths), dtype=core.int32
             ),
-            input_offsets=core.from_list(list(batch.input_offsets), dtype=core.int32),
+            input_offsets=input_offsets,
             cu_seqlens=core.from_list(list(batch.cu_seqlens), dtype=core.int32),
-            block_tables=core.from_list(
-                [list(table) + [-1] * (width - len(table)) for table in tables],
-                dtype=core.int32,
-            ),
+            block_tables=block_tables,
             slot_mapping=core.from_list(slots, dtype=core.int64),
             sample_all_positions=True,
             top_k=1,

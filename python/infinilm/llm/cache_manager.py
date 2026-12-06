@@ -213,6 +213,11 @@ class BlockManager:
         max_num_tokens = start_num_tokens + num_slots - 1
         required_blocks = (max_num_tokens + self.block_size - 1) // self.block_size
         additional_blocks = max(required_blocks - len(block_table), 0)
+        if additional_blocks == 0:
+            first, offset = divmod(start_num_tokens - 1, self.block_size)
+            if offset + num_slots <= self.block_size:
+                start = block_table[first] * self.block_size + offset
+                return block_table, list(range(start, start + num_slots))
         if not self.can_allocate(additional_blocks) and not self.try_free_blocks(
             additional_blocks
         ):
@@ -328,6 +333,8 @@ class BlockManager:
             for table, length in zip(block_tables, keep_lengths)
         ]
         discarded = [page for _, pages in plans for page in pages]
+        if not discarded:
+            return [table for table, _ in plans]
         if len(discarded) != len(set(discarded)):
             raise RuntimeError("verification reservations overlap discarded pages")
         retained = {page for table, _ in plans for page in table}
