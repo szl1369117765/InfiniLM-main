@@ -6,17 +6,19 @@ StreamNotification = _infinicore.StreamNotification
 
 
 def stream_notification(target, producer, consumer, event_flags,
-                        producer_owner, consumer_owner, *, fixed_context=False):
+                        producer_owner, consumer_owner, *, fixed_context=False, reuse_event=True):
     """Create a native notification; owner objects must retain both handles.
 
     Flags are backend-specific and must come from the actual runtime contract.
     Explicit fixed_context selects target at construction and requires the same
     backend/ordinal on subsequent submit calls. Complete before every reuse and
     explicitly close on the creating thread, or use the returned context manager.
+    With reuse_event=False each submit creates its event and destroys it after
+    enqueuing the consumer wait. The default keeps one event for this binding.
     """
     return StreamNotification(device(target)._underlying, producer, consumer,
                               event_flags, producer_owner, consumer_owner,
-                              fixed_context=fixed_context)
+                              fixed_context=fixed_context, reuse_event=reuse_event)
 
 
 def chunked_stream_transfer(target, producer, consumer, event_flags,
