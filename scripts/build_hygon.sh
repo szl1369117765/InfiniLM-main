@@ -69,3 +69,5 @@ lm_lib="$build/InfiniLM/linux/$(uname -m)/release"
 export PYTHONPATH="$lm_lib:$lm/python"
 export LD_LIBRARY_PATH="$lm_lib:$LD_LIBRARY_PATH"
 python -c 'import _infinilm, infinilm; print(_infinilm.__file__); print(infinilm.__file__)'
+"$lm/scripts/build_hygon_test_bridges.sh" "$build"
+printf 'source %q %q %q %q\n' "$lm/scripts/activate_hygon.sh" "$dtk" "$venv" "$build" > "$build/activate.sh"
