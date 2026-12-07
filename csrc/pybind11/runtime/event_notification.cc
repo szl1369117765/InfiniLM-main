@@ -69,11 +69,11 @@ public:
 
     // Bind once for repeated calls. The builtin owns this Python instance;
     // the instance does not own the callback, so there is no reference cycle.
-    py::object bind_submit() {
+    py::object bind_submit(bool wait_only) {
         check_owner();
         (void)live();
         auto bound = std::make_unique<BoundSubmit>(
-            BoundSubmit{this, py::cast(this, py::return_value_policy::reference)});
+            BoundSubmit{this, py::cast(this, py::return_value_policy::reference), wait_only});
         py::capsule capsule(bound.get(), capsule_name(), [](void *ptr) {
             delete static_cast<BoundSubmit *>(ptr);
         });
@@ -124,6 +124,7 @@ private:
     struct BoundSubmit {
         StreamNotification *notification;
         py::object owner;
+        bool wait_only;
     };
 
     static constexpr const char *capsule_name() { return "infinilm.StreamNotification.submit"; }
@@ -136,6 +137,12 @@ private:
         auto *bound = static_cast<BoundSubmit *>(PyCapsule_GetPointer(capsule, capsule_name()));
         if (!bound) return nullptr;
         try {
+            if (bound->wait_only) {
+                auto *self = bound->notification;
+                self->check_owner();
+                self->live().submit_wait(self->fixed_context_);
+                Py_RETURN_NONE;
+            }
             return PyBool_FromLong(bound->notification->submit());
         } catch (const std::bad_alloc &) {
             return PyErr_NoMemory();
@@ -167,9 +174,73 @@ private:
     std::unique_ptr<EventTransaction> transaction_;
 };
 
+struct ConsumerGraphBinding {
+    std::shared_ptr<Runtime> runtime;
+    std::uintptr_t executable;
+    std::uintptr_t stream;
+    py::object graph_owner;
+    py::object stream_owner;
+    py::tuple storage_owners;
+};
+
+constexpr const char *consumer_graph_capsule = "infinilm.consumer_graph";
+
+PyObject *launch_consumer_graph(PyObject *capsule, PyObject *const *, Py_ssize_t nargs) {
+    if (nargs) {
+        PyErr_SetString(PyExc_TypeError, "bound consumer graph expects no arguments");
+        return nullptr;
+    }
+    auto *binding = static_cast<ConsumerGraphBinding *>(
+        PyCapsule_GetPointer(capsule, consumer_graph_capsule));
+    if (!binding) return nullptr;
+    try {
+        binding->runtime->assertOwnerThread();
+        const auto status = infini::rt::runtime::GraphLaunch(
+            reinterpret_cast<infini::rt::runtime::GraphExec>(binding->executable),
+            reinterpret_cast<infini::rt::runtime::Stream>(binding->stream));
+        if (status != infini::rt::runtime::kSuccess)
+            throw std::runtime_error("consumer graph launch failed");
+        Py_RETURN_NONE;
+    } catch (const std::bad_alloc &) {
+        return PyErr_NoMemory();
+    } catch (const std::exception &error) {
+        PyErr_SetString(PyExc_RuntimeError, error.what());
+        return nullptr;
+    } catch (...) {
+        PyErr_SetString(PyExc_RuntimeError, "unknown consumer graph error");
+        return nullptr;
+    }
+}
+
 } // namespace
 
 void bind_event_notification(py::module_ &m) {
+    m.def("_bind_consumer_graph",
+          [](Device device, std::uintptr_t executable, std::uintptr_t stream,
+             py::object graph_owner, py::object stream_owner, py::tuple storage_owners) {
+              if (!executable || !stream || graph_owner.is_none()
+                  || stream_owner.is_none() || py::len(storage_owners) == 0)
+                  throw std::invalid_argument("consumer graph requires live handles and owners");
+              auto runtime = Runtime::create(device);
+              runtime->activate();
+              auto binding = std::make_unique<ConsumerGraphBinding>(
+                  ConsumerGraphBinding{std::move(runtime), executable, stream,
+                                       std::move(graph_owner), std::move(stream_owner),
+                                       std::move(storage_owners)});
+              py::capsule capsule(binding.get(), consumer_graph_capsule, [](void *ptr) {
+                  delete static_cast<ConsumerGraphBinding *>(ptr);
+              });
+              binding.release();
+              static PyMethodDef method = {
+                  "consumer_graph", reinterpret_cast<PyCFunction>(launch_consumer_graph),
+                  METH_FASTCALL, "Launch the retained consumer graph without argument conversion."};
+              auto *callback = PyCFunction_NewEx(&method, capsule.ptr(), nullptr);
+              if (!callback) throw py::error_already_set();
+              return py::reinterpret_steal<py::object>(callback);
+          }, py::arg("device"), py::arg("executable"), py::arg("stream"),
+          py::arg("graph_owner"), py::arg("stream_owner"), py::arg("storage_owners"),
+          "Internal fixed-device graph launch. Drain and release callback before resetting its graph.");
+
     py::class_<StreamNotification>(m, "StreamNotification", R"doc(
 Owner-thread Eager event notification over two borrowed native streams.
 
@@ -196,8 +267,8 @@ close; an already closed object can be garbage-collected on another thread.
              py::arg("fixed_context") = false, py::arg("reuse_event") = true)
         .def_property_readonly("reuse_event", &StreamNotification::reuse_event)
         .def("submit", &StreamNotification::submit)
-        .def("bind_submit", &StreamNotification::bind_submit,
-             "Return an owning no-argument native callback for repeated submit calls.")
+        .def("bind_submit", &StreamNotification::bind_submit, py::arg("wait_only") = false,
+             "Bind a native notification callback. wait_only skips readiness observation and returns None.")
         .def("reset_completion", &StreamNotification::reset_completion)
         .def("record_completion", &StreamNotification::record_completion,
              "Record readiness after consumer work. On Hygon, polling readiness or completing the transaction observes the device event. Complete before reuse.")

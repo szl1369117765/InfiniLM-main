@@ -68,7 +68,19 @@ bool EventTransaction::submit_on_current_device() {
     return submit_impl();
 }
 
-bool EventTransaction::submit_impl() {
+void EventTransaction::submit_wait(bool fixed_context) {
+    check_context();
+    if (state_ != State::Ready)
+        throw std::logic_error("EventTransaction must complete before reuse");
+    if (fixed_context) {
+        submit_impl(false);
+    } else {
+        infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+        submit_impl(false);
+    }
+}
+
+bool EventTransaction::submit_impl(bool observe_ready) {
     consumer_ready_.store(false, std::memory_order_relaxed);
     completed_at_ns_.store(0, std::memory_order_relaxed);
     completion_recorded_ = false;
@@ -76,9 +88,12 @@ bool EventTransaction::submit_impl() {
     try {
         if (reuse_ == Reuse::PerTransaction) create_event();
         check(rt::EventRecord(event_, producer_), "EventRecord");
-        const auto status = rt::EventQuery(event_);
-        const bool ready = status == rt::kSuccess;
-        if (!ready && !rt::IsEventNotReady(status)) check(status, "EventQuery");
+        bool ready = false;
+        if (observe_ready) {
+            const auto status = rt::EventQuery(event_);
+            ready = status == rt::kSuccess;
+            if (!ready && !rt::IsEventNotReady(status)) check(status, "EventQuery");
+        }
         check(rt::StreamWaitEvent(consumer_, event_, 0), "StreamWaitEvent");
         if (reuse_ == Reuse::PerTransaction) destroy_event(event_);
         return ready;

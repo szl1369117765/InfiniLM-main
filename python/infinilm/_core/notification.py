@@ -13,6 +13,8 @@ def stream_notification(target, producer, consumer, event_flags,
     Explicit fixed_context selects target at construction and requires the same
     backend/ordinal on subsequent submit calls. Complete before every reuse and
     explicitly close on the creating thread, or use the returned context manager.
+    bind_submit(wait_only=True) records and waits without querying readiness.
+    Its callback returns None and has the same complete/close requirements.
     With reuse_event=False each submit creates its event and destroys it after
     enqueuing the consumer wait. The default keeps one event for this binding.
     """

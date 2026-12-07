@@ -33,6 +33,8 @@ public:
     // No device query, selection or restoration is performed here. Call submit()
     // when the current device may differ; complete()/close() remain guarded.
     bool submit_on_current_device();
+    // Enqueue the same dependency without a host readiness observation.
+    void submit_wait(bool fixed_context);
     // Outside the API timing window: proves consumer completion before reuse.
     void complete();
     void record_consumer_completion();
@@ -44,7 +46,7 @@ public:
 
 private:
     void check_context() const;
-    bool submit_impl();
+    bool submit_impl(bool observe_ready = true);
     void create_event();
     void destroy_event(infini::rt::runtime::Event &event);
     void refresh_consumer_completion();
