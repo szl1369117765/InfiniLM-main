@@ -1797,6 +1797,24 @@ public:
             || (direct_hc && batch.query_offsets.size() == 4 && env_enabled("INFINILM_MTP_GRAPH_C3_PACKED_TARGET_COLLECTIVES"))
             || (packed_c8 && (direct_hc || packed_draft) && env_enabled("INFINILM_MTP_GRAPH_C8_PACKED_COLLECTIVES")));
         const auto verify_rows = ids->numel();
+        if (capture_mtp && packed_c8 && packed_draft && rt.device().type() == runtime::Device::Type::kHygon
+            && env_enabled("INFINILM_MTP_GRAPH_C8_PACKED_DRAFT_ATTN")) {
+            // Project Draft logits for the whole pack before the rank gather.
+            batch.packed_logits_matrix = batch.packed_collectives;
+            if (batch.packed_decode && verify_rows > 1
+                && cfg_.heads / kV4TensorParallelSize == 8) {
+                // Each one-row request keeps its own sparse indices and split.
+                batch.packed_all_flashmla = batch.swa_indices->size(1) == 128
+                    && batch.c128_indices->size(1) <= 512
+                    && env_enabled("INFINIOPS_DSV4_MLA_ALL_SPLITS");
+                batch.packed_c4_flashmla = batch.packed_all_flashmla
+                    && env_enabled("INFINILM_DSV4_C4_FLASHMLA_SCHEDULE");
+                batch.batch_decode_wo_a = true;
+                batch.packed_moe_gate = env_enabled("INFINILM_DSV4_PACK_MOE_GATE");
+                batch.joined_decode_qkv = env_enabled("INFINILM_DSV4_GRAPH_QKV_JOIN")
+                    && env_enabled("INFINIOPS_DSV4_I8_DECODE_TILE");
+            }
+        }
         const bool c3_batched_verify = packed_c3 && verify_rows <= 12
             && env_enabled("INFINILM_MTP_GRAPH_C3_TARGET_BATCH");
         const bool c8_batched_verify = packed_c8 && verify_rows <= kMtpWideOwners * 4
