@@ -58,7 +58,6 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
             )
         }
         names = {
-            "janus": {"Queue": lambda: SimpleNamespace(sync_q=queue.Queue())},
             "xxhash": {},  # Classic MTP disables prefix hashing.
             "infinilm.infer_engine": {
                 "model_uses_mamba_cache": lambda _: False,
@@ -951,10 +950,11 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
                             with self.assertRaises(StopIteration):
                                 request.close().send(None)
 
-                    stream = request.output_queue
-                    stream.async_q = queue.Queue()
-                    stream.close = lambda: None
-                    stream.wait_closed = wait_closed
+                    stream = SimpleNamespace(
+                        sync_q=queue.Queue(), async_q=queue.Queue(),
+                        close=lambda: None, wait_closed=wait_closed,
+                    )
+                    request._output_queue = stream
                     self.transport.after_prefill = close_request
                     with patch.object(stream.sync_q, "put_nowait", side_effect=RuntimeError("queue closed")):
                         self.assertTrue(self.engine.step())
