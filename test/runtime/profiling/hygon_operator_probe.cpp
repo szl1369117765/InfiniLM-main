@@ -6,6 +6,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <dlfcn.h>
 #include <iostream>
 #include <numeric>
 #include <optional>
@@ -282,15 +283,27 @@ void dynamic_graph(rt::Stream stream, std::size_t elements) {
 
 int main(int argc, char** argv) {
     try {
-        require(argc == 2 || (argc == 3 && std::string(argv[2]) == "shapes"),
-                "usage: hygon_operator_probe output.ndjson [shapes]");
+        const std::string mode = argc == 3 ? argv[2] : "";
+        require(argc == 2 || (argc == 3 && (mode == "shapes" || mode == "cache-audit")),
+                "usage: hygon_operator_probe output.ndjson [shapes|cache-audit]");
         infini::rt::set_runtime_device_type(kHygon);
         check(rt::SetDevice(0), "select Hygon device");
+        using RegisterAudit = int (*)(int, unsigned long long*);
+        RegisterAudit register_audit = nullptr;
+        std::optional<Buffer<unsigned long long>> audit_counts;
+        if (mode == "cache-audit") {
+            register_audit = reinterpret_cast<RegisterAudit>(
+                dlsym(RTLD_DEFAULT, "infini_hygon_cache_audit_register"));
+            require(register_audit != nullptr, "load cache audit support from the InfiniOps SDK");
+            audit_counts.emplace(Type::kInt64, ops::Tensor::Shape{6});
+            require(register_audit(0, static_cast<unsigned long long*>(audit_counts->tensor().data())) == 0,
+                    "register device cache audit counters");
+        }
         rt::Stream primary = nullptr, secondary = nullptr;
         check(rt::StreamCreate(&primary), "create primary stream");
         check(rt::StreamCreate(&secondary), "create dependent stream");
         require(prof::StartWithDeviceMarkers(1, 1024) == prof::Result::kSuccess, "start capture");
-        if (argc == 3) {
+        if (mode == "shapes") {
             dynamic_graph(primary, 16);
             dynamic_graph(primary, 32);
             std::cout << "validated two cold Graph builds and four steady Graph replays\n";
@@ -306,6 +319,14 @@ int main(int argc, char** argv) {
             fused_cache_write(primary, true);
             asynchronous_dependency(primary, secondary);
             std::cout << "validated quant/dequant, MoE route, VideoNSA, Mamba F32/BF16, cache skip, FlashMLA and cross-stream wait\n";
+        }
+        if (audit_counts) {
+            const std::vector<unsigned long long> expected{1, 3, 1, 7, 1, 7};
+            const auto& counts = audit_counts->download();
+            require(register_audit(0, nullptr) == 0, "clear device cache audit counters");
+            require(counts == expected, "device counters disagree with physical cache writes");
+            for (auto count : counts) std::cout << count << ' ';
+            std::cout << "device cache audit counts\n";
         }
         require(prof::Stop(argv[1]) == prof::Result::kSuccess, "export capture");
         check(rt::StreamDestroy(primary), "destroy primary stream");
