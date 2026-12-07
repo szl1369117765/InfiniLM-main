@@ -831,7 +831,26 @@ void RankWorker::thread_loop() {
                         const bool graph_enabled = enable_graph_compiling_ && rank_info_.pp_size == 1;
                         // For a one-row Draft proposal, the last token is all
                         // positions. Draft prefill/repair still request all rows.
-                        const bool mtp_graph_candidate = graph_enabled && !local_args.mtp_draft_cache_only && (local_args.rollback_v4_cache || local_args.mtp_scratch_step || local_args.mtp_graph_direct_commit || local_args.mtp_graph_draft_seed || (classic_draft && local_args.target_hidden_states && !local_args.sample_all_positions && !local_args.return_draft_hidden_states));
+                        const auto *draft_q1_mode = std::getenv("INFINILM_MTP_GRAPH_DRAFT_Q1");
+                        const bool draft_q1 = draft_q1_mode && std::string_view(draft_q1_mode) == "1"
+                            && rank_info_.device.type() == runtime::Device::Type::kHygon
+                            && local_args.input_ids && *local_args.input_ids
+                            && (*local_args.input_ids)->numel() == 1
+                            && local_args.top_k == 1 && !local_args.sampling_rows && !local_args.random_values;
+                        const auto *packed_draft_mode = std::getenv("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
+                        const auto *draft_reuse_mode = std::getenv("INFINILM_MTP_GRAPH_C3_DRAFT_REUSE");
+                        const bool draft_reuse = draft_reuse_mode && std::string_view(draft_reuse_mode) == "1"
+                            && local_args.target_hidden_states && local_args.return_draft_hidden_states;
+                        const bool packed_draft = packed_draft_mode && std::string_view(packed_draft_mode) == "1"
+                            && rank_info_.device.type() == runtime::Device::Type::kHygon
+                            && (!local_args.target_hidden_segments.empty() || draft_reuse)
+                            && local_args.top_k == 1 && !local_args.sampling_rows && !local_args.random_values;
+                        const bool draft_graph = classic_draft
+                            && (packed_draft || (local_args.target_hidden_states
+                                && (draft_q1 || (!local_args.sample_all_positions && !local_args.return_draft_hidden_states))));
+                        const bool mtp_graph_candidate = graph_enabled && !local_args.mtp_draft_cache_only
+                            && (local_args.rollback_v4_cache || local_args.mtp_scratch_step
+                                || local_args.mtp_graph_direct_commit || local_args.mtp_graph_draft_seed || draft_graph);
                         std::shared_ptr<const nsa::Proof> nsa_proof;
                         // These retained RUN locals are OUTSIDE the inner try.
                         // Its catch sees the real exception before these locals unwind.
@@ -1050,7 +1069,7 @@ void RankWorker::thread_loop() {
                                 forward_context_.model_decode_greedy =
                                     forward_context_.model_decode_barrier && effective_args.input_offsets &&
                                     effective_args.input_offsets.value() &&
-                                    effective_args.input_offsets.value()->size(0) == 2 && parameter_greedy();
+                                    parameter_greedy();
                                 forward_context_.mtp_snapshot_barrier =
                                     effective_args.rollback_v4_cache ? barrier_ : nullptr;
                                 forward_context_.mtp_graph_barrier = mtp_graph_candidate ? barrier_ : nullptr;
@@ -1161,7 +1180,7 @@ void RankWorker::thread_loop() {
                                     if (!local_args.random_values) {
                                         const auto draws = local_args.mtp_graph_draft_seed
                                                              ? local_args.input_ids.value()->numel()
-                                                             : 1;
+                                                             : n_out;
                                         for (size_t i = 0; i < draws; ++i) {
                                             (void)std::uniform_real_distribution<float>(0, 1)(rng_);
                                         }

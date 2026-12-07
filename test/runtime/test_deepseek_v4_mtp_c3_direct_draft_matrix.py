@@ -18,10 +18,10 @@ OPTIONS = {
 DIRECT = {"INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT": "1"}
 
 
-def run_arm(proposal, repair, *, specs=SPECS, rounds=2, permit_direct=True):
+def run_arm(proposal, repair, *, specs=SPECS, rounds=2, permit_direct=True, k=3):
     runner, requests, draft, core = make_case(
         False,
-        3,
+        k,
         specs,
         transport_options=OPTIONS,
         modes=(proposal, repair),

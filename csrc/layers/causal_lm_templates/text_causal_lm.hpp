@@ -3,6 +3,7 @@
 #include <exception>
 #pragma once
 
+#include "../../engine/distributed/communication_group.hpp"
 #include "../../global_state/forward_context.hpp"
 
 #include "../../models/infinilm_model.hpp"
@@ -54,7 +55,7 @@ namespace infinilm::layers::causal_lm_templates {
  * using Qwen3CausalLM = TextCausalLM<Qwen3Model>;
  * @endcode
  */
-template <typename Model>
+template <typename Model, bool ShardHygonLogits = false>
 class TextCausalLM : public InfinilmModel {
 public:
     TextCausalLM(infinilm::runtime::Runtime &runtime, std::shared_ptr<config::ModelConfig> model_config,
@@ -76,7 +77,22 @@ public:
 
             model_ = this->bind_child("model", std::make_shared<Model>(runtime, model_config, rank_info, attention_backend, ep_config));
             if (is_last_pp_stage()) {
-                lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                if constexpr (ShardHygonLogits) {
+                    if (runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+                        && (dtype == infinilm::runtime::DataType::kBFloat16
+                            || dtype == infinilm::runtime::DataType::kFloat16)
+                        && rank_info.tp_size > 1 && !head_output_dtype
+                        && vocab_size % static_cast<size_t>(rank_info.tp_size) == 0) {
+                        lm_head_ = this->bind_child("lm_head",
+                            std::make_shared<linear::ColumnParallelLinear>(
+                                runtime, hidden_size, vocab_size, false, dtype, rank_info.tp_rank, rank_info.tp_size));
+                        lm_head_comm_ = rank_info.comm;
+                        lm_head_tp_ = static_cast<size_t>(rank_info.tp_size);
+                    }
+                }
+                if (!lm_head_) {
+                    lm_head_ = this->bind_child("lm_head", std::make_shared<infinilm::layers::linear::ReplicatedLinear>(runtime, hidden_size, vocab_size, false, dtype, head_output_dtype));
+                }
                 shift_host = infinilm::runtime::Tensor::from_blob(&shift_value, {1}, infinilm::runtime::DataType::kInt32,
                                                                   infinilm::runtime::Device{infinilm::runtime::Device::Type::kCpu});
                 last_token_shift_ = infinilm::runtime::Tensor::empty(runtime, {1}, infinilm::runtime::DataType::kInt32);
@@ -134,7 +150,7 @@ public:
             }
         }
 
-        auto logits = lm_head_->forward(*forward_context.runtime, lm_head_input);
+        auto logits = project_logits(*forward_context.runtime, lm_head_input);
         return {logits, hidden_states};
     }
 
@@ -148,16 +164,47 @@ public:
             throw std::runtime_error("TextCausalLM::logits_from_hidden called on a non-last pipeline stage");
         }
         auto lm_head_input = hidden_states;
-        return lm_head_->forward(runtime, lm_head_input);
+        return project_logits(runtime, lm_head_input);
     }
 
     Model &model() { return *model_; }
 
 protected:
     std::shared_ptr<Model> model_;
-    std::shared_ptr<infinilm::layers::linear::ReplicatedLinear> lm_head_;
+    std::shared_ptr<infinilm::layers::linear::BaseLinear> lm_head_;
 
 private:
+    infinilm::runtime::Tensor project_logits(infinilm::runtime::Runtime &runtime,
+                                             infinilm::runtime::Tensor &hidden) const {
+        auto logits = lm_head_->forward(runtime, hidden);
+        if constexpr (ShardHygonLogits) {
+            if (lm_head_comm_) {
+                const auto shard_size = logits->shape().back();
+                const auto rows = logits->numel() / shard_size;
+                auto logits_shape = logits->shape();
+                logits_shape.back() *= lm_head_tp_;
+                if (rows == 0) {
+                    return infinilm::runtime::Tensor::empty(runtime, logits_shape, logits->dtype());
+                }
+                auto rank_major = infinilm::runtime::Tensor::empty(
+                    runtime, {lm_head_tp_, rows, shard_size}, logits->dtype());
+                engine::distributed::allgather_(runtime, rank_major, logits, lm_head_comm_);
+                if (rows == 1) {
+                    return rank_major->view(logits_shape);
+                }
+                auto ordered = infinilm::runtime::Tensor::empty(
+                    runtime, {rows, lm_head_tp_, shard_size}, logits->dtype());
+                ordered->copy_from(runtime, rank_major->permute({1, 0, 2}));
+                return ordered->view(logits_shape);
+            }
+        }
+        return logits;
+    }
+
+    // The engine's CommunicationGroup owns the communicator.
+    infinicclComm_t lm_head_comm_{nullptr};
+    size_t lm_head_tp_{1};
+
     bool is_last_pp_stage() const { return pp_stage_ + 1 == pp_size_; }
 
     size_t pp_size_{1};

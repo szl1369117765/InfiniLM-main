@@ -713,15 +713,23 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
     const auto &rank_segments = input.target_hidden_segments_by_rank;
     const bool c3_draft_repair_cache_only = input.mtp_draft_cache_only && rank_segments.has_value();
     if (input.mtp_graph_direct_commit) {
-        const auto owners = paged ? paged->max_batch_size() : 0;
-        const auto *enabled = std::getenv(owners == 1
+        const auto capacity = paged ? paged->max_batch_size() : 0;
+        const bool packed_graph = (capacity == 3 || (capacity == 8 && env_enabled("INFINILM_MTP_GRAPH_C8")))
+            && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
+        size_t owners = capacity;
+        if (packed_graph && input.input_offsets && *input.input_offsets
+            && (*input.input_offsets)->numel() > 0) {
+            owners = (*input.input_offsets)->numel() - 1;
+        }
+        const auto *enabled = std::getenv(packed_graph ? "INFINILM_MTP_GRAPH_C3_DRAFT_PACKED" : capacity == 1
                                               ? "INFINILM_MTP_GRAPH_K3_DIRECT_COMMIT"
                                               : "INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT");
         const auto [c4_ring, c128_ring] = deepseek_v4_raw_ring_rows();
         if (!enabled || std::string_view(enabled) != "1" || !enable_graph_compiling_
             || !classic_mtp_target_ || nsa_pool_epoch_ || dist.pp_size != 1
             || dist.tp_device_ids.size() != 8 || dist.moe_ep_size != 1 || !paged
-            || (owners != 1 && owners != 3) || paged->block_size() != models::deepseek_v4::kV4PageSize
+            || (packed_graph ? (owners == 0 || owners > capacity) : (owners != 1 && owners != 3))
+            || paged->block_size() != models::deepseek_v4::kV4PageSize
             || c4_ring != 16 || c128_ring != 256
             || rank_hidden || input.target_hidden_states || !input.return_draft_hidden_states
             || !input.sample_all_positions || input.top_k != 1 || input.sampling_rows || input.random_values
@@ -784,8 +792,12 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
         // Graph-enabled engines still run this prefill eagerly. Permit only the
         // initial Target head selection or the initial output-free Draft write.
         const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get());
+        const auto capacity = paged ? paged->max_batch_size() : 0;
+        const bool packed_graph = (capacity == 3 || (capacity == 8 && env_enabled("INFINILM_MTP_GRAPH_C8")))
+            && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
+        const auto max_owners = packed_graph && input.mtp_last_logits ? capacity : 1u;
         if (!enable_graph_compiling_ || communication_group_.get_dist_config().pp_size != 1
-            || !paged || paged->max_batch_size() != 1
+            || !paged || (capacity != 1 && !packed_graph)
             || (input.mtp_last_logits && !classic_mtp_target_)
             || input.mtp_last_logits == input.mtp_draft_cache_only
             || input.mtp_last_logits == rank_hidden.has_value()
@@ -804,27 +816,37 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
         const auto &positions = input.position_ids;
         const bool positions_i64 = cpu_vector(positions, DataType::kInt64);
         if (!ids || !*ids || (*ids)->ndim() != 2 || (*ids)->size(0) != 1
-            || !cpu_vector(offsets, DataType::kInt32) || (*offsets)->numel() != 2
-            || !cpu_vector(past, DataType::kInt32) || (*past)->numel() != 1
-            || !cpu_vector(total, DataType::kInt32) || (*total)->numel() != 1
+            || !cpu_vector(offsets, DataType::kInt32) || (*offsets)->numel() < 2
+            || (*offsets)->numel() > max_owners + 1
+            || !cpu_vector(past, DataType::kInt32) || (*past)->numel() + 1 != (*offsets)->numel()
+            || !cpu_vector(total, DataType::kInt32) || (*total)->numel() != (*past)->numel()
             || (!positions_i64 && !cpu_vector(positions, DataType::kInt32))
             || (*positions)->numel() != (*ids)->numel()) {
             throw std::invalid_argument("Classic NextN Graph prefill requires one packed span and CPU metadata");
         }
         const auto *bounds = reinterpret_cast<const int32_t *>((*offsets)->data());
-        const auto past_rows = *reinterpret_cast<const int32_t *>((*past)->data());
-        const auto total_rows = *reinterpret_cast<const int32_t *>((*total)->data());
-        if (bounds[0] != 0 || bounds[1] <= (input.mtp_last_logits ? 1 : 0)
-            || static_cast<size_t>(bounds[1]) != (*ids)->numel() || past_rows != 0
-            || total_rows != bounds[1]) {
-            throw std::invalid_argument("Classic NextN Graph prefill requires a nonempty zero-past span");
+        const auto *past_rows = reinterpret_cast<const int32_t *>((*past)->data());
+        const auto *total_rows = reinterpret_cast<const int32_t *>((*total)->data());
+        const auto owners = (*past)->numel();
+        const auto rows = (*ids)->numel();
+        if (bounds[0] != 0 || bounds[owners] <= 0
+            || static_cast<size_t>(bounds[owners]) != rows
+            || (input.mtp_last_logits && rows == owners)) {
+            throw std::invalid_argument("Classic NextN Graph prefill offsets do not cover all rows");
         }
-        for (int32_t row = 0; row < bounds[1]; ++row) {
-            const auto position = positions_i64
-                                    ? reinterpret_cast<const int64_t *>((*positions)->data())[row]
-                                    : reinterpret_cast<const int32_t *>((*positions)->data())[row];
-            if (position != row) {
-                throw std::invalid_argument("Classic NextN Graph prefill positions must begin at zero and be contiguous");
+        for (size_t owner = 0; owner < owners; ++owner) {
+            const auto begin = bounds[owner], end = bounds[owner + 1];
+            if (begin < 0 || end <= begin || static_cast<size_t>(end) > rows
+                || past_rows[owner] != 0 || total_rows[owner] != end - begin) {
+                throw std::invalid_argument("Classic NextN Graph prefill requires nonempty zero-past spans");
+            }
+            for (int32_t row = begin; row < end; ++row) {
+                const auto position = positions_i64
+                    ? reinterpret_cast<const int64_t *>((*positions)->data())[row]
+                    : reinterpret_cast<const int32_t *>((*positions)->data())[row];
+                if (position != row - begin) {
+                    throw std::invalid_argument("Classic NextN Graph prefill positions must begin at zero and be contiguous");
+                }
             }
         }
     }

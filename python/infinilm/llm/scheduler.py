@@ -3,6 +3,7 @@ Scheduler - Request scheduling and batch management with Paged Attention KV Cach
 """
 
 import logging
+import os
 import queue
 import threading
 from contextlib import ExitStack, contextmanager
@@ -44,7 +45,9 @@ class _SpeculativeCacheReservation:
     def permits_packed_direct_target(self, tables):
         self._assert_active()
         scheduler = self.ops._scheduler
-        if (not self.submitted or self.completed or self.scratch_pages or len(self.rows) not in (1, 3)
+        owner_limit = 8 if scheduler.max_batch_size == 8 and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" else 3
+        if (not self.submitted or self.completed or self.scratch_pages
+                or not 1 <= len(self.rows) <= min(scheduler.max_batch_size, owner_limit)
                 or scheduler.enable_prefix_caching or not all(tables)
                 or tables != tuple(provisional for _, _, _, provisional, _ in self.rows)):
             return False
@@ -751,7 +754,7 @@ class Scheduler:
                 ) // self.block_size
                 continue
 
-            current_prefill_extra_blocks += self._get_prefill_extra_blocks(req)
+            current_prefill_extra_blocks += self._get_remaining_kv_blocks(req)
             scheduled_requests.append(req)
 
             if req.chunked_prefill_pending:
@@ -1068,13 +1071,8 @@ class Scheduler:
 
         # Calculate blocks needed for running requests
         for req in self.running_queue.snapshot():
-            remaining_tokens = (
-                req.sampling_params.max_tokens - req.get_num_generated_tokens()
-            )
-            num_blocks_needed = (
-                remaining_tokens + self.block_size - 1
-            ) // self.block_size
-            total_required_blocks += num_blocks_needed
+            # Existing KV pages can still hold future decode tokens.
+            total_required_blocks += self._get_remaining_kv_blocks(req)
 
         return total_required_blocks
 
@@ -1134,7 +1132,7 @@ class Scheduler:
         # Compare with total usable blocks in cache manager
         return total_required_blocks <= self.cache_manager.get_total_usable_blocks()
 
-    def _get_prefill_extra_blocks(self, request: InferenceRequest) -> int:
+    def _get_remaining_kv_blocks(self, request: InferenceRequest) -> int:
         total_length = request.get_prompt_length()
         total_length += request.sampling_params.max_tokens
         total_required_blocks = (total_length + self.block_size - 1) // self.block_size

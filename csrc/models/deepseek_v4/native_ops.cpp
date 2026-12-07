@@ -1,3 +1,4 @@
+#include "request_rows.hpp"
 #include "native_ops.hpp"
 
 #include "execution/submit.hpp"
@@ -116,7 +117,7 @@ runtime::Tensor sparse_mla(runtime::Runtime &runtime, const runtime::Tensor &que
 
 runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Tensor &input,
                                    const RoutedExperts &routing, const W8A8ExpertWeights &weights,
-                                   double swiglu_limit, std::optional<double> routed_scale) {
+                                   double swiglu_limit, std::optional<double> routed_scale, bool tile_decode) {
     if (!input) throw std::invalid_argument("DeepSeek V4 routed experts require input");
     using Op = infini::ops::DeepseekV4W8a8Experts;
     auto output = runtime::Tensor::empty(runtime, input->shape(), input->dtype());
@@ -136,6 +137,18 @@ runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Ten
         && weights.down()->size(2) == 256
         && (routed_scale ? weights.down()->size(0) == 256 && routing.weights->size(1) == 6
                          : weights.down()->size(0) == 1 && routing.weights->size(1) == 1);
+    if (tile_decode && grouped_shape && rows > 8 && rows <= 32) {
+        // Balance independent token rows so every tile fits the decode expert
+        // kernel, including the smaller tail of a partially filled batch.
+        const size_t tile_count = (rows + 7) / 8;
+        const size_t tile_rows = (rows + tile_count - 1) / tile_count;
+        for (size_t first = 0; first < rows; first += tile_rows) {
+            const RequestRows part{first, std::min(tile_rows, rows - first)};
+            submit_rows(part.slice(input), {part.slice(routing.weights), part.slice(routing.indices)},
+                        part.slice(output));
+        }
+        return output;
+    }
     if (rows > grouped_max_rows && grouped_shape) {
         const auto *setting = std::getenv("INFINILM_DSV4_EXPERT_PREFILL_TILING");
         if (!setting || std::string_view(setting) != "0") {

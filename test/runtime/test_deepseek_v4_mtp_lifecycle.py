@@ -115,7 +115,7 @@ class ClassicMTPLifecycleTest(unittest.TestCase):
         scheduler = SimpleNamespace(
             _scheduler_thread_id=threading.get_ident(),
             _active_requests={req.request_id: req for req in requests},
-            cache_manager=manager, enable_prefix_caching=False,
+            cache_manager=manager, enable_prefix_caching=False, max_batch_size=3,
         )
         ops = scheduler_module.SpeculativeCacheOps(scheduler)
         reservation = scheduler_module._SpeculativeCacheReservation(ops)

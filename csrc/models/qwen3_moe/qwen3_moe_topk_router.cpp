@@ -51,8 +51,8 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
     if (!hidden_states || hidden_states->device() != runtime.device() || weight_->device() != runtime.device()) {
         throw std::invalid_argument("Legacy MoE router input/weight device mismatch");
     }
-    if (runtime.isGraphRecording()) {
-        throw std::logic_error("Legacy MoE requires eager execution");
+    if (runtime.isGraphRecording() && runtime.device().type() != infinilm::runtime::Device::Type::kHygon) {
+        throw std::logic_error("Legacy MoE graph routing requires the Hygon native backend");
     }
 }
 std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRouter::forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
@@ -74,7 +74,9 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
             logits, std::optional<infinilm::runtime::Tensor>{},
             std::optional<infinilm::runtime::Tensor>{}, norm_topk_prob_, scores, indices, scratch);
         INFINILM_TRACE_OP(MoeTopkSoftmax, scores);
-        runtime.syncStream();
+        if (!runtime.isGraphRecording()) {
+            runtime.syncStream();
+        }
         return std::make_tuple(scores, indices);
     } catch (...) {
         if (runtime.isGraphRecording()) {

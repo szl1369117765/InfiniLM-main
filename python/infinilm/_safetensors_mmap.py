@@ -96,16 +96,27 @@ def _read_buffered(file, size):
     return storage
 
 
+def _warm_file_pages(file, size):
+    """Sequentially fill the file cache with a bounded userspace buffer."""
+    scratch = memoryview(bytearray(min(size, 8 * 1024 * 1024)))
+    file.seek(0)
+    remaining = size
+    while remaining:
+        count = file.readinto(scratch[:min(remaining, len(scratch))])
+        if not count:
+            raise OSError("Unexpected EOF while prefetching safetensors shard")
+        remaining -= count
+
 class SafeTensorsMmap:
     """Validate one shard and expose only borrowed, read-only bit-views.
 
     Keep the returned arrays alive until the consuming H2D copy completes.
     Closing the reader does not invalidate outstanding borrowed arrays.
-    Optional buffered reads populate one CPU shard sequentially before use.
+    Buffered reads use private storage. Readahead warms the mmap page cache.
     """
 
     def __init__(self, path: os.PathLike | str, *, read_mode="mmap"):
-        if read_mode not in ("mmap", "buffered", "auto"):
+        if read_mode not in ("mmap", "buffered", "auto", "readahead"):
             raise ValueError(f"Unknown INFINILM_WEIGHT_READ_MODE: {read_mode!r}")
         self._mapping = None
         with open(path, "rb", buffering=0) as file:
@@ -116,8 +127,21 @@ class SafeTensorsMmap:
             try:
                 tensors, metadata, data_start = self._validate(mapping)
                 selected = read_mode
-                if selected == "auto":
-                    selected = "mmap" if _is_fully_resident(mapping, file_stat) else "buffered"
+                if read_mode in ("auto", "readahead"):
+                    if _is_fully_resident(mapping, file_stat):
+                        selected = "mmap"
+                    elif (
+                        read_mode == "readahead"
+                        and sys.platform.startswith("linux")
+                        and file_stat.st_uid == os.geteuid()
+                    ):
+                        _warm_file_pages(file, file_stat.st_size)
+                        selected = (
+                            "readahead" if _is_fully_resident(mapping, file_stat)
+                            else "buffered"
+                        )
+                    else:
+                        selected = "buffered"
                     print(f"WEIGHT_READ_SELECT {os.path.basename(path)} {selected}", flush=True)
                 if selected == "buffered":
                     mapping.close()

@@ -200,7 +200,7 @@ close; an already closed object can be garbage-collected on another thread.
              "Return an owning no-argument native callback for repeated submit calls.")
         .def("reset_completion", &StreamNotification::reset_completion)
         .def("record_completion", &StreamNotification::record_completion,
-             "Enqueue native CPU readiness after the consumer work; Eager only. Complete before reuse.")
+             "Record readiness after consumer work. On Hygon, polling readiness or completing the transaction observes the device event. Complete before reuse.")
         .def_property_readonly("consumer_ready", &StreamNotification::consumer_ready)
         .def_property_readonly("completion_timestamp_ns", &StreamNotification::completion_timestamp_ns)
         .def("complete", &StreamNotification::complete)

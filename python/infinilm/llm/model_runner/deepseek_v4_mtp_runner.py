@@ -3,6 +3,8 @@
 import os
 from dataclasses import replace
 
+from infinilm.profiling import phase
+
 from ..sampling_params import validate_stop_strings, validate_stop_token_ids
 from .deepseek_v4_mtp_sampling import RequestSampling, validate_request_sampling
 from .deepseek_v4_mtp_verify import GreedyVerifyBatch, GreedyVerifyRequest
@@ -192,7 +194,7 @@ class DeepSeekV4MTPRunner:
             # reserved until the transport has resolved the full transaction.
             reservation.mark_submitted()
             tables = tuple(tuple(candidate["block_table"]) for candidate in candidates)
-            keep_final_graph = self.num_draft_tokens == 3 and getattr(
+            keep_final_graph = getattr(
                 self.transport, "graph_batched_draft_proposal", False
             )
             batched = (
@@ -201,24 +203,25 @@ class DeepSeekV4MTPRunner:
                 and (self.num_draft_tokens == 1 or len(candidates) > 1)
                 and all(not candidate["req"].sampling_params.do_sample for candidate in candidates)
             )
-            if batched:
-                proposals = [self._proposal_request(candidate) for candidate in candidates]
-                counts = tuple(candidate["draft_count"] for candidate in candidates)
-                proposal_options = {"keep_final_graph": True} if keep_final_graph else {}
-                if keep_final_graph and os.getenv("INFINILM_MTP_GRAPH_C3_BATCH_FINAL_DRAFT") == "1":
-                    # Recheck the live lease at the last hop, after earlier Draft writes.
-                    proposal_options["permit_final_batch"] = lambda: (
-                        self.transport.graph_packed_direct_enabled() and reservation.permits_packed_direct_target(tables)
+            with phase("mtp_draft", sum(row["draft_count"] for row in candidates)):
+                if batched:
+                    proposals = [self._proposal_request(candidate) for candidate in candidates]
+                    counts = tuple(candidate["draft_count"] for candidate in candidates)
+                    proposal_options = {"keep_final_graph": True} if keep_final_graph else {}
+                    if keep_final_graph and os.getenv("INFINILM_MTP_GRAPH_C3_BATCH_FINAL_DRAFT") == "1":
+                        # Recheck the live lease at the last hop, after earlier Draft writes.
+                        proposal_options["permit_final_batch"] = lambda: (
+                            self.transport.graph_packed_direct_enabled() and reservation.permits_packed_direct_target(tables)
+                        )
+                    chains = self.transport.propose_batched(
+                        proposals, tables, counts, **proposal_options,
                     )
-                chains = self.transport.propose_batched(
-                    proposals, tables, counts, **proposal_options,
-                )
-                requests = [replace(request, draft_tokens=chain)
-                            for request, chain in zip(proposals, chains, strict=True)]
-            else:
-                requests = [
-                    self._propose(candidate, table) for candidate, table in zip(candidates, tables)
-                ]
+                    requests = [replace(request, draft_tokens=chain)
+                                for request, chain in zip(proposals, chains, strict=True)]
+                else:
+                    requests = [
+                        self._propose(candidate, table) for candidate, table in zip(candidates, tables)
+                    ]
             if self.branch_draft_lengths:
                 (request,) = requests
                 depths = dict.fromkeys(
@@ -239,20 +242,27 @@ class DeepSeekV4MTPRunner:
                     branch_verify = verify(branches, tables[0], scratch_tables[:len(branches)], self.max_context)
                 else:
                     branch_verify = self.transport.serial_branch_transaction(branches, tables[0])
-                with branch_verify as (transaction, winner):
+                with phase("mtp_verify", len(branches)), branch_verify as (transaction, winner):
                     intents = (winner,)
-                    transaction.commit(winner)
+                    with phase("mtp_apply", 1):
+                        transaction.commit(winner)
             else:
                 batch = GreedyVerifyBatch.pack(requests, self.max_context)
-                graph_direct_selector = {
-                    1: "graph_single_direct_enabled", 3: "graph_packed_direct_enabled",
-                }.get(len(candidates), "")
+                if getattr(self.transport, "graph_packed_draft", False):
+                    graph_direct_selector = "graph_packed_direct_enabled"
+                else:
+                    graph_direct_selector = {
+                        1: "graph_single_direct_enabled", 3: "graph_packed_direct_enabled",
+                    }.get(len(candidates), "")
                 direct_option = None
-                if self.num_draft_tokens == 3:
-                    if getattr(self.transport, graph_direct_selector, lambda: False)():
-                        direct_option = "graph_packed_direct_commit"
-                    elif len(candidates) == 3 and getattr(self.transport, "eager_packed_direct_enabled", lambda: False)():
-                        direct_option = "eager_packed_direct_commit"
+                if getattr(self.transport, graph_direct_selector, lambda: False)():
+                    direct_option = "graph_packed_direct_commit"
+                elif (
+                    self.num_draft_tokens == 3
+                    and len(candidates) == 3
+                    and getattr(self.transport, "eager_packed_direct_enabled", lambda: False)()
+                ):
+                    direct_option = "eager_packed_direct_commit"
                 direct_options = (
                     {direct_option: True}
                     if direct_option is not None
@@ -260,9 +270,13 @@ class DeepSeekV4MTPRunner:
                     and reservation.permits_packed_direct_target(tables)
                     else {}
                 )
-                with self.transport.target_transaction(
+                with phase("mtp_verify", len(candidates)), self.transport.target_transaction(
                     batch, tables[0] if len(candidates) == 1 else tables,
-                    **({"batch_draft_seed": True} if batched and self.num_draft_tokens == 1 else {}),
+                    **(
+                        {"batch_draft_seed": True}
+                        if batched and self.num_draft_tokens == 1 and not keep_final_graph
+                        else {}
+                    ),
                     **direct_options,
                 ) as transaction:
                     intents = (
@@ -272,7 +286,8 @@ class DeepSeekV4MTPRunner:
                             transaction.rows, omit_terminal=getattr(transaction, "omit_terminal", False),
                         )
                     )
-                    transaction.commit(intents[0] if len(candidates) == 1 else intents)
+                    with phase("mtp_apply", len(intents)):
+                        transaction.commit(intents[0] if len(candidates) == 1 else intents)
             reservation.mark_completed()
             reservation.commit([intent.retain_length for intent in intents])
 

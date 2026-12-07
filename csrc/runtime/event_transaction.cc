@@ -45,10 +45,10 @@ void EventTransaction::create_event() {
     event_ = created;
 }
 
-void EventTransaction::destroy_event() {
-    if (event_) {
+void EventTransaction::destroy_event(rt::Event &event) {
+    if (event) {
         // A failed native destroy does not prove that the handle is reusable.
-        const auto old = std::exchange(event_, nullptr);
+        const auto old = std::exchange(event, nullptr);
         check(rt::EventDestroy(old), "EventDestroy");
     }
 }
@@ -80,7 +80,7 @@ bool EventTransaction::submit_impl() {
         const bool ready = status == rt::kSuccess;
         if (!ready && !rt::IsEventNotReady(status)) check(status, "EventQuery");
         check(rt::StreamWaitEvent(consumer_, event_, 0), "StreamWaitEvent");
-        if (reuse_ == Reuse::PerTransaction) destroy_event();
+        if (reuse_ == Reuse::PerTransaction) destroy_event(event_);
         return ready;
     } catch (...) { state_ = State::Failed; throw; }
 }
@@ -111,6 +111,32 @@ void EventTransaction::reset_consumer_completion() {
     completed_at_ns_.store(0, std::memory_order_relaxed);
 }
 
+void EventTransaction::refresh_consumer_completion() {
+    if (!completion_event_ || !completion_recorded_ || state_ != State::InFlight
+        || consumer_ready_.load(std::memory_order_acquire)) return;
+
+    check_context();
+    infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+    try {
+        const auto status = rt::EventQuery(completion_event_);
+        if (status == rt::kSuccess) {
+            publish_consumer_completion(this);
+        } else if (!rt::IsEventNotReady(status)) {
+            check(status, "EventQuery consumer completion");
+        }
+    } catch (...) { state_ = State::Failed; throw; }
+}
+
+bool EventTransaction::consumer_ready() {
+    refresh_consumer_completion();
+    return consumer_ready_.load(std::memory_order_acquire);
+}
+
+uint64_t EventTransaction::completion_timestamp_ns() {
+    refresh_consumer_completion();
+    return completed_at_ns_.load(std::memory_order_acquire);
+}
+
 void EventTransaction::record_consumer_completion() {
     check_context();
     if (state_ != State::InFlight || completion_recorded_)
@@ -118,7 +144,18 @@ void EventTransaction::record_consumer_completion() {
     infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
     completion_recorded_ = true;
     try {
-        check(rt::LaunchHostFunc(consumer_, &publish_consumer_completion, this), "LaunchHostFunc");
+        if (runtime_->device().type() == Device::Type::kHygon) {
+            // HIP host callbacks can remain queued behind unrelated GPU work
+            // after this stream has completed its consumer kernel.
+            if (!completion_event_) {
+                rt::Event created = nullptr;
+                check(rt::EventCreateWithFlags(&created, flags_), "EventCreate consumer completion");
+                completion_event_ = created;
+            }
+            check(rt::EventRecord(completion_event_, consumer_), "EventRecord consumer completion");
+        } else {
+            check(rt::LaunchHostFunc(consumer_, &publish_consumer_completion, this), "LaunchHostFunc");
+        }
     } catch (...) { state_ = State::Failed; throw; }
 }
 
@@ -127,6 +164,13 @@ void EventTransaction::complete() {
     if (state_ == State::Ready) return;
     if (state_ != State::InFlight) throw std::logic_error("failed/closed EventTransaction cannot complete");
     infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+    if (completion_event_ && completion_recorded_
+        && !consumer_ready_.load(std::memory_order_acquire)) {
+        try {
+            check(rt::EventSynchronize(completion_event_), "EventSynchronize consumer completion");
+            publish_consumer_completion(this);
+        } catch (...) { state_ = State::Failed; throw; }
+    }
     synchronize(consumer_);
     state_ = State::Ready;
 }
@@ -142,7 +186,8 @@ void EventTransaction::close() {
         synchronize(consumer_);
     }
     try {
-        destroy_event();
+        destroy_event(completion_event_);
+        destroy_event(event_);
         state_ = State::Closed;
     } catch (...) { state_ = State::Failed; throw; }
 }

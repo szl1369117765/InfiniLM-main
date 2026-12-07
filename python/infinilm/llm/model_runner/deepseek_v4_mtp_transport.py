@@ -164,7 +164,13 @@ class _TargetTransaction:
                 "MTP commit must match the current verify decision exactly once"
             )
         if self.batch_draft_seed:
-            self._commit_k1_draft_batch(decisions)
+            self._commit_draft_batch_with_seed(decisions)
+        elif (
+            self.graph_batched_direct_draft_repair
+            and self.transport.graph_packed_draft
+            and os.getenv("INFINILM_MTP_GRAPH_C3_DRAFT_REUSE") == "1"
+        ):
+            self._commit_draft_batch_with_seed(decisions, keep_seed_hidden=True)
         elif self.graph_batched_direct_draft_repair:
             # Direct verify already materialized the retained Target rows.
             # Each owner consumes only its own prefix from the packed HC.
@@ -324,7 +330,7 @@ class _TargetTransaction:
             hidden = _slice_hidden(hidden, begin, count)
         return tokens, start, hidden
 
-    def _commit_k1_draft_batch(self, decisions):
+    def _commit_draft_batch_with_seed(self, decisions, *, keep_seed_hidden=False):
         updates, segments, seed_owners = {}, [], []
         for index, (intent, table) in enumerate(
             zip(decisions, self.tables, strict=True)
@@ -353,14 +359,28 @@ class _TargetTransaction:
                 seed_owners.append(intent.owner if seed_next else None)
 
         if segments and (any(seed_owners) or not self.transport.draft_cache_only):
-            ids, _ = self.transport._forward_draft_segments(
-                segments, return_hidden=False
+            return_hidden = keep_seed_hidden and any(owner is not None for owner in seed_owners)
+            ids, hidden = self.transport._forward_draft_segments(
+                segments,
+                return_hidden=return_hidden,
+                worker_join=self.transport.graph_packed_draft,
             )
+            if return_hidden:
+                total_rows = sum(len(segment.tokens) for segment in segments)
+                if not hidden or len(hidden) != len(segments[0].hidden) or any(
+                    row.shape[0] != total_rows for row in hidden
+                ):
+                    raise RuntimeError(
+                        "Packed Draft seed requires the complete HC span from every rank"
+                    )
+            offset = 0
             for owner, token, segment in zip(seed_owners, ids, segments, strict=True):
+                offset += len(segment.tokens)
                 if owner is not None:
                     state = updates[owner]
                     page_count = (state.position - 1) // self.transport.page_size + 1
-                    state.seed = _DraftSeed(token, (), segment.table[:page_count])
+                    seed_hidden = _slice_hidden(hidden, offset - 1, 1) if return_hidden else ()
+                    state.seed = _DraftSeed(token, seed_hidden, segment.table[:page_count])
         else:
             # The native output-free policy accepts only a single span.
             for segment in segments:
@@ -515,6 +535,8 @@ class _V4Transport:
         graph_batched_draft_proposal=False,
         graph_batched_direct_draft_repair=False,
         graph_packed_direct_available=False,
+        graph_packed_draft=False,
+        packed_owner_limit=3,
         graph_single_direct_available=False,
         eager_packed_direct_available=False,
         graph_prefill_last_logits=False,
@@ -548,6 +570,8 @@ class _V4Transport:
         self.last_logits = last_logits
         self.k1_graph_seed = k1_graph_seed
         self.graph_packed_direct_available = graph_packed_direct_available
+        self.graph_packed_draft = graph_packed_draft
+        self.packed_owner_limit = packed_owner_limit
         self.graph_single_direct_available = graph_single_direct_available
         self.eager_packed_direct_available = eager_packed_direct_available
         self.eager_c3_serial_prefill_available = eager_c3_serial_prefill_available
@@ -558,7 +582,7 @@ class _V4Transport:
     def graph_packed_direct_enabled(self):
         return (
             self.graph_packed_direct_available
-            and os.getenv("INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT") == "1"
+            and (self.graph_packed_draft or os.getenv("INFINILM_MTP_GRAPH_C3_DIRECT_COMMIT") == "1")
         )
 
     def graph_single_direct_enabled(self):
@@ -1023,9 +1047,13 @@ class _V4Transport:
         }
         greedy = sampling is None or all(state is None for state in sampling)
         graph_last_logits = (
-            self.graph_prefill_last_logits and count == 1 and greedy and len(tokens) > 1
+            greedy
+            and len(tokens) > count
+            and (self.graph_packed_draft or (count == 1 and self.graph_prefill_last_logits))
         )
-        graph_cache_only = self.graph_prefill_draft_cache_only and count == 1 and greedy
+        graph_cache_only = greedy and (
+            self.graph_packed_draft or (count == 1 and self.graph_prefill_draft_cache_only)
+        )
         last_logits = graph_last_logits or (
             self.last_logits and len(tokens) > count and greedy
         )
@@ -1164,10 +1192,9 @@ class _V4Transport:
             batch_final = (
                 keep_final_graph
                 and permit_final_batch is not None
-                and counts == (3, 3, 3)
-                and depth == 2
+                and counts == (depth + 1,) * 3
                 and all(
-                    len(chain) == depth and chain[-1] not in request.eos_token_ids
+                    len(chain) == depth and (not chain or chain[-1] not in request.eos_token_ids)
                     for chain, request in zip(chains, requests, strict=True)
                 )
                 and permit_final_batch()
@@ -1199,7 +1226,7 @@ class _V4Transport:
             ids, rows = self._forward_draft_segments(
                 segments,
                 return_hidden=next_depth,
-                worker_join=keep_final_graph,
+                worker_join=keep_final_graph or self.graph_packed_draft,
             )
             if next_depth and (
                 not rows
@@ -1248,13 +1275,20 @@ class _V4Transport:
             )
             return sampling.select(logits[0])
         (token,), _ = self._forward(
-            self.target, (anchor,), position, table, return_hidden=False
+            self.target,
+            (anchor,),
+            position,
+            table,
+            return_hidden=False,
+            sample_all_positions=False,
         )
         return token
 
     def _packed_direct_tables(self, batch, tables):
         spans = tuple(zip(batch.past_kv_lengths, batch.total_kv_lengths, strict=True))
-        if len(tables) not in (1, 3) or any(
+        owners = len(tables)
+        supported_owners = 1 <= owners <= self.packed_owner_limit if self.graph_packed_draft else owners in (1, 3)
+        if not supported_owners or any(
             start <= 0 or not 2 <= end - start <= 4 for start, end in spans
         ):
             return None
@@ -1322,11 +1356,11 @@ class _V4Transport:
         direct_tables = None
         direct_graph_enabled = (
             self.graph_single_direct_enabled
-            if len(tables) == 1
+            if len(tables) == 1 and not self.graph_packed_draft
             else self.graph_packed_direct_enabled
         )
         direct_option = None
-        if not (stochastic or batch_draft_seed):
+        if not stochastic and (not batch_draft_seed or self.graph_packed_draft):
             if graph_packed_direct_commit and direct_graph_enabled():
                 direct_option = "graph_direct_commit"
             elif (
@@ -1426,7 +1460,7 @@ class _V4Transport:
                 self.graph_batched_direct_draft_repair
                 and direct_option == "graph_direct_commit"
                 and direct_tables is not None
-                and len(tables) == 3
+                and (len(tables) == 3 or self.graph_packed_draft)
             ),
             eager_c3_repair_cache_only=eager_c3_repair_cache_only,
         )
@@ -1863,9 +1897,15 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
     eager_packed_direct_available = _eager_packed_direct_available(
         config, target_engine
     )
+    # Native direct verification requires these constants to be prepared at
+    # Target construction. Keep protected verification when they are disabled.
+    graph_c8 = config.max_batch_size == 8 and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
+    if graph_c8 and getattr(target_engine, "mtp_graph_batch8_version", 0) != 1:
+        raise RuntimeError("Packed C8 MTP requires the native batch-8 Graph extension")
     graph_direct_available = (
         config.enable_graph
-        and config.num_draft_tokens == 3
+        and (config.num_draft_tokens == 3 or config.max_batch_size == 3 or graph_c8)
+        and os.getenv("INFINILM_MTP_GRAPH_PACKED_SHARED_EXPERT_CONSTANTS") == "1"
         and config.pipeline_parallel_size == 1
         and config.tensor_parallel_size == 8
         and config.moe_ep_size == 1
@@ -1874,13 +1914,29 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
         and getattr(target_engine, "mtp_graph_packed_direct_commit_version", 0) == 1
         and getattr(target_engine, "deepseek_v4_raw_ring_rows", None) == (16, 256)
     )
+    graph_packed_draft = (
+        config.enable_graph
+        and (config.max_batch_size == 3 or graph_c8)
+        and os.getenv("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED") == "1"
+    )
+    if graph_packed_draft and (
+        not graph_direct_available
+        or getattr(target_engine, "mtp_graph_packed_draft_version", 0) != 1
+    ):
+        raise RuntimeError("Packed Draft needs native Graph support and prepared shared constants")
+    if (
+        graph_packed_draft
+        and os.getenv("INFINILM_MTP_GRAPH_C3_DRAFT_REUSE") == "1"
+        and getattr(target_engine, "mtp_graph_packed_draft_reuse_version", 0) != 1
+    ):
+        raise RuntimeError("Packed Draft seed reuse requires native q1–q4 Graph support")
     graph_k3_draft_seed = _graph_k3_draft_seed_enabled(
         config,
         graph_direct_available and config.max_batch_size == 1,
         InferEngine,
     )
     draft_cache_only = _draft_cache_only_enabled(config, InferEngine)
-    batched_draft = _batched_draft_enabled(config)
+    batched_draft = graph_packed_draft or _batched_draft_enabled(config)
     # The protected verify still rolls back in Graph mode. Only the subsequent
     # materialization of its retained rows is batched, using the eager HC path.
     if config.enable_graph:
@@ -1906,7 +1962,7 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
     graph_batched_draft_proposal = (
         c3_graph and os.getenv("INFINILM_MTP_GRAPH_BATCHED_DRAFT_PROPOSAL") == "1"
     )
-    graph_batched_direct_draft_repair = (
+    graph_batched_direct_draft_repair = graph_packed_draft or (
         c3_graph and os.getenv("INFINILM_MTP_GRAPH_BATCHED_DIRECT_DRAFT_REPAIR") == "1"
     )
     draft_batch_size = (
@@ -2013,7 +2069,9 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
         batched_draft_repair=batched_draft_repair,
         graph_batched_draft_proposal=graph_batched_draft_proposal,
         graph_batched_direct_draft_repair=graph_batched_direct_draft_repair,
-        graph_packed_direct_available=c3_graph,
+        graph_packed_direct_available=c3_graph or (graph_c8 and graph_direct_available),
+        graph_packed_draft=graph_packed_draft,
+        packed_owner_limit=8 if graph_c8 else 3,
         graph_single_direct_available=graph_direct_available
         and config.max_batch_size == 1,
         eager_packed_direct_available=eager_packed_direct_available,

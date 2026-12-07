@@ -71,6 +71,9 @@ inline void bind_infer_engine(py::module &m) {
         m, "InferEngine", py::release_gil_before_calling_cpp_dtor());
     infer_engine.def_property_readonly("deepseek_v4_raw_ring_rows", &InferEngine::deepseek_v4_raw_ring_rows);
     infer_engine.def_property_readonly("mtp_graph_packed_direct_commit_version", [](const InferEngine &) { return 1; });
+    infer_engine.attr("mtp_graph_batch8_version") = 1;
+    infer_engine.attr("mtp_graph_packed_draft_version") = 1;
+    infer_engine.attr("mtp_graph_packed_draft_reuse_version") = 1;
     infer_engine.def_property_readonly("mtp_eager_packed_direct_commit_version", [](const InferEngine &) { return 1; });
     infer_engine.attr("mtp_draft_cache_only_version") = 1;
     infer_engine.attr("mtp_c3_draft_repair_cache_only_version") = 1;

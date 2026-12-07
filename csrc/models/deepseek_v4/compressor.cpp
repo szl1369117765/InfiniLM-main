@@ -57,9 +57,20 @@ runtime::Tensor Compressor::project_and_pool(runtime::Runtime &runtime,
           });
     auto output = runtime::Tensor::empty(runtime, {sources->size(0), head_dim_}, projection->dtype());
     using Op = infini::ops::DeepseekV4Compress;
-    execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
-                          Op::DefaultConfig(runtime.device().type()), projection, ape_, sources,
-                          state_slots, state, output);
+    const auto pool = [&](const runtime::Tensor &values, const runtime::Tensor &slots) {
+        execution::submit<Op>(runtime, execution::RecordingPolicy::DeviceOnly,
+                              Op::DefaultConfig(runtime.device().type()), values, ape_, sources,
+                              slots, state, output);
+    };
+    if (!sources->size(0) && projection->size(0) > 4) {
+        // The Hygon state-only scatter accepts one speculative span (2-4 rows).
+        // Preserve packed GEMM geometry and write each owner's own state slots.
+        for_each_request(query_offsets, [&](const RequestRows &part) {
+            pool(part.slice(projection), part.slice(state_slots));
+        });
+    } else {
+        pool(projection, state_slots);
+    }
     return output;
 }
 

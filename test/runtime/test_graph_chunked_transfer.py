@@ -11,7 +11,7 @@ import pytest
 root=Path(__file__).resolve().parents[2] / 'python/infinilm/_core'
 package=types.ModuleType('chunk_test_pkg');package.__path__=[str(root)]
 sys.modules['chunk_test_pkg']=package
-from chunk_test_pkg.graph_chunked_transfer import GraphChunkedTransfer
+from chunk_test_pkg.graph_chunked_transfer import GraphChunkedTransfer, GraphCompletionMailbox
 
 
 class Backend:
@@ -102,3 +102,25 @@ def test_reentrant_close_rejected():
     b=Backend();p=GraphChunkedTransfer(4,2,b)
     with pytest.raises(RuntimeError):p.capture(lambda r:p.close(),lambda r:None)
     assert p.state=='closed'
+
+
+def test_mailbox_waits_for_the_current_generation_before_reuse():
+    signal = [12]
+    mailbox = GraphCompletionMailbox(lambda: signal[0], lambda: signal.__setitem__(0, 0))
+    assert mailbox.completion_timestamp_ns == 0
+    mailbox.prepare(13)
+    assert signal[0] == mailbox.completion_timestamp_ns == 0
+    signal[0] = 12
+    assert mailbox.completion_timestamp_ns == 0
+    with pytest.raises(RuntimeError, match='previous graph completion'):
+        mailbox.prepare(14)
+
+    signal[0] = 13
+    first_timestamp = mailbox.completion_timestamp_ns
+    assert first_timestamp > 0
+    assert mailbox.completion_timestamp_ns == first_timestamp
+
+    mailbox.prepare(14)
+    assert signal[0] == mailbox.completion_timestamp_ns == 0
+    signal[0] = 14
+    assert mailbox.completion_timestamp_ns >= first_timestamp

@@ -6,7 +6,49 @@ completion conservatively publishes every logical chunk in that group; it does
 not claim an earlier per-element completion time. No torch dependency here.
 """
 from threading import get_ident
+from time import monotonic_ns
 from .chunked_transfer import plan_chunks
+
+
+class GraphCompletionMailbox:
+    """Owner-thread observation of an ordered D2H completion signal.
+
+    The backend owns and retains the coherent pinned storage. Capture a D2H
+    write after the work being acknowledged, and prepare the expected nonzero
+    generation after draining the previous replay and before launching again.
+    The timestamp records when the owner observes that generation.
+    """
+
+    def __init__(self, read_signal, clear_signal):
+        self._owner = get_ident()
+        self._read_signal = read_signal
+        self._clear_signal = clear_signal
+        self._generation = None
+        self._timestamp_ns = 0
+
+    def prepare(self, generation):
+        self._check_owner()
+        if type(generation) is not int or generation == 0:
+            raise ValueError('graph completion generation must be a nonzero integer')
+        if self._generation is not None and not self._timestamp_ns:
+            raise RuntimeError('observe the previous graph completion before preparing a new generation')
+        self._clear_signal()
+        if self._read_signal() != 0:
+            raise RuntimeError('graph completion mailbox did not clear')
+        self._generation = generation
+        self._timestamp_ns = 0
+
+    @property
+    def completion_timestamp_ns(self):
+        self._check_owner()
+        if (self._generation is not None and not self._timestamp_ns
+                and self._read_signal() == self._generation):
+            self._timestamp_ns = monotonic_ns()
+        return self._timestamp_ns
+
+    def _check_owner(self):
+        if get_ident() != self._owner:
+            raise RuntimeError('GraphCompletionMailbox belongs to another thread')
 
 
 class GraphChunkedTransfer:

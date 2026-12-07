@@ -59,6 +59,25 @@ class CheckpointPrefetchTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     reader.SafeTensorsMmap(path, read_mode=mode)
 
+    @unittest.skipUnless(reader.sys.platform.startswith("linux"), "requires Linux page cache probing")
+    def test_readahead_preserves_bytes_and_falls_back(self):
+        value = torch.tensor([-128, -1, 0, 127], dtype=torch.int8)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "weights.safetensors"
+            save_file({"weight": value}, str(path))
+            for warmed, selected in ((True, "readahead"), (False, "buffered")):
+                with self.subTest(warmed=warmed), patch.object(
+                    reader, "_is_fully_resident", side_effect=[False, warmed]
+                ), patch.object(
+                    reader, "_warm_file_pages", wraps=reader._warm_file_pages
+                ) as warm:
+                    with reader.SafeTensorsMmap(path, read_mode="readahead") as shard:
+                        self.assertEqual(shard.read_mode, selected)
+                        array = shard.tensor_bytes("weight")
+                    warm.assert_called_once()
+                    self.assertFalse(array.flags.writeable)
+                    self.assertEqual(array.tobytes(), value.numpy().tobytes())
+
     def test_qwen3_moe_uses_native_auto_reader_and_prefetch(self):
         values = {
             'model.embed_tokens.weight': torch.tensor([1.0, 2.0], dtype=torch.bfloat16),
@@ -114,6 +133,25 @@ class CheckpointPrefetchTest(unittest.TestCase):
         self.assertEqual(reads, [0, 1])
         iterator.close()
         self.assertEqual(reads, [0, 1])
+
+    def test_prefetch_two_shards_keeps_checkpoint_order(self):
+        first_two = threading.Barrier(2)
+        third_ready = threading.Event()
+        reads = []
+
+        def read(path):
+            reads.append(path)
+            if path in (0, 1):
+                first_two.wait(5)
+            if path == 2:
+                third_ready.set()
+            return {"value": path}, 0.0
+
+        iterator = loading._prefetch_checkpoint_shards(list(range(4)), read, depth=2)
+        self.assertEqual(next(iterator)[1], {"value": 0})
+        self.assertTrue(third_ready.wait(5))
+        self.assertEqual(set(reads), {0, 1, 2})
+        self.assertEqual([path for path, _, _, _ in iterator], [1, 2, 3])
 
     def test_prefetch_propagates_reader_error(self):
         def read(path):

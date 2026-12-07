@@ -80,6 +80,24 @@ class C3FinalDraftTest(unittest.TestCase):
             )
         )
 
+    def test_shorter_k_uses_one_target_graph_and_batches_the_final_draft(self):
+        for k in (1, 2):
+            with self.subTest(k=k):
+                with patch.dict(os.environ, {FLAG: "0"}):
+                    baseline, _ = run_arm(False, False, k=k)
+                with patch.dict(os.environ, {FLAG: "1"}):
+                    candidate, calls = run_arm(True, True, k=k)
+                    protected, fallback_calls = run_arm(
+                        True, True, k=k, permit_direct=False
+                    )
+
+                self.assertEqual(candidate, baseline)
+                self.assertEqual([row[2] for row in calls], [1, 1])
+                self.assertEqual(calls[0][0], [(3, True)] * (k - 1) + [(3, False)])
+                self.assertEqual(protected[:3], candidate[:3])
+                self.assertEqual([row[2] for row in fallback_calls], [2, 2])
+                self.assertEqual(fallback_calls[0][0][-3:], [(1, False)] * 3)
+
     def test_scoped_fallbacks_keep_existing_calls(self):
         for label, specs, options in (
             ("protected intent", SPECS, {"direct": False}),

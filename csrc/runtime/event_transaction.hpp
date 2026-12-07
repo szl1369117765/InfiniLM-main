@@ -37,8 +37,8 @@ public:
     void complete();
     void record_consumer_completion();
     void reset_consumer_completion();
-    bool consumer_ready() const noexcept { return consumer_ready_.load(std::memory_order_acquire); }
-    uint64_t completion_timestamp_ns() const noexcept { return completed_at_ns_.load(std::memory_order_acquire); }
+    bool consumer_ready();
+    uint64_t completion_timestamp_ns();
     void close();
     State state() const noexcept { return state_; }
 
@@ -46,7 +46,8 @@ private:
     void check_context() const;
     bool submit_impl();
     void create_event();
-    void destroy_event();
+    void destroy_event(infini::rt::runtime::Event &event);
+    void refresh_consumer_completion();
     void synchronize(infini::rt::runtime::Stream stream);
 
     std::shared_ptr<Runtime> runtime_;
@@ -54,6 +55,7 @@ private:
     unsigned int flags_;
     Reuse reuse_;
     infini::rt::runtime::Event event_ = nullptr;
+    infini::rt::runtime::Event completion_event_ = nullptr;
     State state_ = State::Ready;
     std::atomic<bool> consumer_ready_{false};
     std::atomic<uint64_t> completed_at_ns_{0};

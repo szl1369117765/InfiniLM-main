@@ -3,7 +3,7 @@
 import unittest
 
 from infinilm.llm.request import RequestStatus
-from test_chunked_prefill_sched import make_request, make_scheduler
+from test_chunked_prefill_sched import make_request, make_scheduler, run_scheduler
 
 
 def complete(scheduler, output, finish=False):
@@ -64,6 +64,22 @@ class SchedulerFairnessTest(unittest.TestCase):
         self.assertIsNotNone(output)
         self.assertTrue(output.is_prefill)
         self.assertEqual(output.scheduled_requests, [waiting])
+
+    def test_running_reservation_counts_only_additional_kv_pages(self):
+        for prompt_length, waiting_fits in ((8, True), (15, False)):
+            with self.subTest(prompt_length=prompt_length):
+                scheduler = make_scheduler(max_batch_size=1, num_blocks=2)
+                running = make_request("running", prompt_length)
+                waiting = make_request("waiting", 8)
+                scheduler.add_request(running)
+                complete(scheduler, scheduler.schedule())
+
+                self.assertEqual(len(running.block_table), 1)
+                self.assertEqual(scheduler.can_accept_request(waiting, 0), waiting_fits)
+
+                scheduler.add_request(waiting)
+                self.assertTrue(run_scheduler(scheduler, [running, waiting]))
+                self.assertEqual(scheduler.cache_manager.get_total_usable_blocks(), 2)
 
     def test_running_reservation_scanned_once_per_admission_batch(self):
         s = make_scheduler(max_batch_size=4, num_blocks=1024)

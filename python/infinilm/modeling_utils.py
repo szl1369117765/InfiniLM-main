@@ -7,6 +7,7 @@ import os
 import re
 import time
 import zipfile
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple, Union
 
@@ -280,8 +281,8 @@ def _load_checkpoint_shard(file_path, dtype, preserve_fp32_suffixes, *, raw, key
     )
 
 
-def _prefetch_checkpoint_shards(paths, read_shard, *, enabled=True):
-    """Keep at most the current shard and one in-flight shard alive."""
+def _prefetch_checkpoint_shards(paths, read_shard, *, enabled=True, depth=1):
+    """Read ahead up to depth shards and yield them in checkpoint order."""
     if not enabled:
         for path in paths:
             params, read_s = read_shard(path)
@@ -290,23 +291,23 @@ def _prefetch_checkpoint_shards(paths, read_shard, *, enabled=True):
             finally:
                 del params
         return
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="weight-reader") as pool:
-        pending = pool.submit(read_shard, paths[0]) if paths else None
+    with ThreadPoolExecutor(max_workers=depth, thread_name_prefix="weight-reader") as pool:
+        pending = deque(pool.submit(read_shard, path) for path in paths[:depth])
         try:
             for index, path in enumerate(paths):
                 started = time.perf_counter()
-                params, read_s = pending.result()
-                pending = None  # Do not retain a completed Future's shard storage.
+                params, read_s = pending.popleft().result()
                 wait_s = time.perf_counter() - started
-                if index + 1 < len(paths):
-                    pending = pool.submit(read_shard, paths[index + 1])
+                next_index = index + depth
+                if next_index < len(paths):
+                    pending.append(pool.submit(read_shard, paths[next_index]))
                 try:
                     yield path, params, read_s, wait_s
                 finally:
                     del params
         finally:
-            if pending is not None:
-                pending.cancel()
+            for future in pending:
+                future.cancel()
 
 
 def load_model_state_dict_by_file(
@@ -333,7 +334,7 @@ def load_model_state_dict_by_file(
         "INFINILM_WEIGHT_READ_MODE",
         "auto" if model_type in ("deepseek_v4", "qwen3_moe") and os.environ.get("HYGON_ARCH") else "mmap",
     )
-    if read_mode not in ("mmap", "buffered", "auto"):
+    if read_mode not in ("mmap", "buffered", "auto", "readahead"):
         raise ValueError(f"Unknown INFINILM_WEIGHT_READ_MODE: {read_mode!r}")
     is_ernie = model_type == "ernie4_5_moe_vl"
     tie_word_embeddings = not is_v4_mtp and _declares_tied_embeddings(model.hf_config)
@@ -541,9 +542,14 @@ def load_model_state_dict_by_file(
                 return params, time.perf_counter() - started
 
             prefetch = model_type in ("deepseek_v4", "qwen3_moe")
-            print(f"Weight read mode: {read_mode}; prefetch={prefetch}", flush=True)
+            prefetch_depth = 2 if read_mode == "readahead" else 1
+            print(
+                f"Weight read mode: {read_mode}; prefetch={prefetch}; "
+                f"prefetch_depth={prefetch_depth if prefetch else 0}",
+                flush=True,
+            )
             for file_path, params, read_s, wait_s in _prefetch_checkpoint_shards(
-                file_list, read_shard, enabled=prefetch
+                file_list, read_shard, enabled=prefetch, depth=prefetch_depth
             ):
                 batch_timing.clear()
                 batch_timing.update(read_s=read_s, wait_s=wait_s)

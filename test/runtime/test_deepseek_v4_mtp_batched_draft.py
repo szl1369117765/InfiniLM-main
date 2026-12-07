@@ -161,7 +161,11 @@ class Engine:
                     output.append((rank, owner, pos + int(self.draft), token, upstream))
         self.calls.append((tuple(spans), all_positions))
         self.return_hidden.append(options["return_draft_hidden_states"])
+        if options.get("mtp_draft_cache_only"):
+            return {"mtp_draft_cache_only_used": True}
         result = {"output_ids": Tensor(predictions)}
+        if options.get("mtp_last_logits"):
+            result["mtp_last_logits_used"] = True
         if options.get("mtp_graph_direct_commit"):
             assert not self.draft and not options["rollback_v4_cache"]
             result["execution_report"] = {
@@ -285,6 +289,63 @@ def decode(runner, requests, *, cache_ops=None):
 
 
 class BatchedDraftTest(unittest.TestCase):
+    def test_packed_graph_keeps_greedy_output_and_avoids_target_replay(self):
+        specs = tuple(
+            (str(idx), page, 9, ()) for idx, page in enumerate(range(1, 10, 3))
+        )
+        for k in (1, 2, 3):
+            with self.subTest(k=k):
+                options = {
+                    "graph_packed_draft": True,
+                    "graph_packed_direct_available": True,
+                    "graph_batched_direct_draft_repair": True,
+                }
+                packed, requests, _, _ = make_case(
+                    True, k, specs, transport_options=options
+                )
+                ref, reference, _, _ = make_case(False, k, specs)
+                for _ in range(2):
+                    target_calls = len(packed.target.calls)
+                    actual = decode(packed, requests, cache_ops=CacheOps(permit_direct=True))
+                    expected = decode(ref, reference, cache_ops=CacheOps(permit_direct=False))
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(len(packed.target.calls) - target_calls, 1)
+                    self.assertEqual(len(packed.target.calls[-1][0]), 3)
+
+    def test_packed_repair_reuses_seed_across_accepted_and_rejected_drafts(self):
+        specs = (("a", 1, 12, ()), ("b", 4, 12, ()), ("c", 7, 12, (72,)))
+        options = {
+            "graph_packed_draft": True,
+            "graph_packed_direct_available": True,
+            "graph_batched_direct_draft_repair": True,
+        }
+        for k in (2, 3):
+            with self.subTest(k=k):
+                ref, reference, ref_draft, _ = make_case(
+                    True, k, specs, transport_options=options
+                )
+                packed, requests, draft, _ = make_case(
+                    True, k, specs, transport_options=options
+                )
+                for round_no in range(2):
+                    with patch.dict(os.environ, {"INFINILM_MTP_GRAPH_C3_DRAFT_REUSE": "0"}):
+                        expected = decode(ref, reference, cache_ops=CacheOps(permit_direct=True))
+                    with patch.dict(os.environ, {"INFINILM_MTP_GRAPH_C3_DRAFT_REUSE": "1"}):
+                        actual = decode(packed, requests, cache_ops=CacheOps(permit_direct=True))
+                    self.assertEqual(actual, expected)
+                    self.assertEqual(
+                        [req.block_table for req in requests],
+                        [req.block_table for req in reference],
+                    )
+                    if round_no == 0:
+                        for owner in ("a", "b"):
+                            self.assertTrue(packed.transport.states[owner].seed.hidden)
+                        self.assertIsNone(packed.transport.states["c"].seed)
+                        # The scheduler stops submitting the owner that emitted EOS.
+                        requests = [request for request in requests if request.request_id != "c"]
+                        reference = [request for request in reference if request.request_id != "c"]
+                self.assertLess(len(draft.calls), len(ref_draft.calls))
+
     def test_serial_prefill_is_available_only_to_c3_k3_eager_single_chains(self):
         settings = dict(
             enable_graph=False,

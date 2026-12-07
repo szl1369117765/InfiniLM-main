@@ -1,3 +1,4 @@
+import os
 from dataclasses import dataclass
 from typing import Optional
 
@@ -85,7 +86,16 @@ class EngineConfig:
             or type(self.num_draft_tokens) is not int
             or self.num_draft_tokens not in (1, 2, 3)
             or type(self.max_batch_size) is not int
-            or self.max_batch_size not in (1, 2, 3)
+            or (
+                self.max_batch_size not in (1, 2, 3)
+                and not (
+                    self.max_batch_size == 8 and self.enable_graph
+                    and self.device == "hygon"
+                    and self.tensor_parallel_size == 8
+                    and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
+                    and os.getenv("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED") == "1"
+                )
+            )
             or self.cache_type != "paged"
             or self.attn_backend != "paged-attn"
             or self.block_size != 256
@@ -100,7 +110,7 @@ class EngineConfig:
             raise ValueError(
                 "classic DeepSeek V4 MTP requires a Draft and paged-attn "
                 "with 256-token pages, 1-3 requests, 1-3 draft tokens, local KV, "
-                "and TP expert placement"
+                "and TP expert placement unless opt-in TP8 Graph C8 is enabled"
             )
         lengths = self.nextn_branch_draft_lengths
         execution = self.nextn_branch_execution

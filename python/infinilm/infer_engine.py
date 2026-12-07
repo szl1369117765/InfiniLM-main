@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from infinilm.cache import PagedKVCacheConfig
 from infinilm.distributed import DistConfig
 from infinilm.lib import _infinilm
+from infinilm.profiling import native_forward
 
 from . import _core as infinicore
 from .exception_utils import handle_oom_and_exit
@@ -615,7 +616,7 @@ class InferEngine(_infinilm.InferEngine):
             )
             if self.model_type == "deepseek_v4" and hasattr(model_input, "_sampled_logits_only"):
                 model_input._sampled_logits_only = True
-            return infinicore.Tensor(super().forward(model_input).output_ids)
+            return infinicore.Tensor(native_forward(super().forward, model_input).output_ids)
         except BaseException as e:
             handle_oom_and_exit(e)
             raise
@@ -658,7 +659,8 @@ class InferEngine(_infinilm.InferEngine):
         mtp_graph_draft_seed=False,
     ):
         try:
-            output = super().forward(
+            output = native_forward(
+                super().forward,
                 self._build_input(
                     input_ids,
                     position_ids=position_ids,
