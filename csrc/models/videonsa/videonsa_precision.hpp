@@ -19,11 +19,9 @@ inline runtime::Tensor precise_biased_linear(runtime::Runtime &runtime,
     layers::linear::validate_projection(runtime, input, weight, bias, input->dtype(), false);
     auto gemm_input = input;
     auto gemm_weight = weight;
-    // The BW BF16->FP32 BLAS path for this nonaligned vision-MLP shape
-    // produced different results for identical inputs. FP32 operands select
-    // the repeatable native path, without changing the shared GEMM policy.
-    if (input->numel() / input->shape().back() == 256
-        && weight->shape() == runtime::Shape{3420, 1280}) {
+    // The nonaligned Hygon vision MLP projection needs FP32 operands
+    // across patch counts to preserve bias accumulation before BF16 rounding.
+    if (weight->shape() == runtime::Shape{3420, 1280}) {
         gemm_input = runtime::Tensor::empty(runtime, input->shape(), runtime::DataType::kFloat32);
         gemm_weight = runtime::Tensor::empty(runtime, weight->shape(), runtime::DataType::kFloat32);
         auto config = infini::ops::Cast::DefaultConfig(runtime.device().type());
