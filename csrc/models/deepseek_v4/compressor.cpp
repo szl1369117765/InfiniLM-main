@@ -1,4 +1,5 @@
 #include "compressor.hpp"
+#include <cstdlib>
 #include "native_ops.hpp"
 #include "request_rows.hpp"
 
@@ -62,7 +63,11 @@ runtime::Tensor Compressor::project_and_pool(runtime::Runtime &runtime,
                               Op::DefaultConfig(runtime.device().type()), values, ape_, sources,
                               slots, state, output);
     };
-    if (!sources->size(0) && projection->size(0) > 4) {
+    const auto* batched=std::getenv("IND03_C128_BATCH_STATE");
+    const bool full_state=batched && batched[0]=='1' && batched[1]==0
+        && projection->size(0)<=64 && projection->dtype()==runtime::DataType::kFloat32
+        && runtime.device().type()==runtime::Device::Type::kHygon && packed_projection;
+    if (!sources->size(0) && projection->size(0) > 4 && !full_state) {
         // The Hygon state-only scatter accepts one speculative span (2-4 rows).
         // Preserve packed GEMM geometry and write each owner's own state slots.
         for_each_request(query_offsets, [&](const RequestRows &part) {

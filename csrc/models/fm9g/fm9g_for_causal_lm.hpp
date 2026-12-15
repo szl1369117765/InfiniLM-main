@@ -64,14 +64,14 @@ using FM9GDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer
 using FM9GModel = infinilm::layers::causal_lm_templates::TextModel<FM9GDecoderLayer, true>;
 
 // FM9GForCausalLM: extends TextCausalLM, sets MuP alpha on lm_head
-class FM9GForCausalLM : public infinilm::layers::causal_lm_templates::TextCausalLM<FM9GModel> {
+class FM9GForCausalLM : public infinilm::layers::causal_lm_templates::TextCausalLM<FM9GModel, true> {
 public:
     FM9GForCausalLM(infinilm::runtime::Runtime &runtime,
                     std::shared_ptr<infinilm::config::ModelConfig> model_config,
                     const engine::distributed::RankInfo &rank_info,
                     backends::AttentionBackend attention_backend,
                     const layers::moe::EPConfig &ep_config)
-        : TextCausalLM<FM9GModel>(runtime, model_config, rank_info, attention_backend, ep_config) {
+        : TextCausalLM<FM9GModel, true>(runtime, model_config, rank_info, attention_backend, ep_config) {
         try {
             if (model_config->get_config_json().contains("dim_model_base")) {
                 float dim_model_base = model_config->get<float>("dim_model_base");

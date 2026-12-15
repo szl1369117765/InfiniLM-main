@@ -1,3 +1,10 @@
+#include "execution/graph/graph.hpp"
+#include <cstdlib>
+#include "layers/attention/hygon/profile.hpp"
+extern "C" int fminit(int) __attribute__((weak));
+extern "C" int fmrun(int,const void*,const void*,void*,int,int,int,void*) __attribute__((weak));
+using FG=infinilm::execution::graph::GraphTensor;
+using FC=infinilm::execution::graph::RecordedCall;
 #include "none_quantization.hpp"
 #include "../../weights/weights.hpp"
 #include "../linear/dense.hpp"
@@ -6,6 +13,57 @@
 #include <optional>
 #include <stdexcept>
 
+namespace infinilm::layers::linear {
+inline infinilm::runtime::Tensor dense_fm(
+    infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &input,
+    const infinilm::runtime::Tensor &weight, const std::optional<infinilm::runtime::Tensor> &bias,
+    float alpha = 1.0F, std::optional<infinilm::runtime::DataType> output_dtype = std::nullopt,
+    bool packed = false, infinilm::runtime::Tensor output = {}) {
+    const auto dtype = output ? output->dtype() : output_dtype.value_or(input ? input->dtype() : infinilm::runtime::DataType::kFloat32);
+    validate_projection(runtime, input, weight, bias, dtype, packed);
+    auto shape = input->shape();
+    shape.back() = weight->size(packed ? 1 : 0);
+    if (output && (output->shape() != shape || output->device() != runtime.device())) {
+        throw std::invalid_argument("linear views or runtime do not match");
+    }
+    if (!output) {
+        output = infinilm::runtime::Tensor::empty(runtime, shape, dtype);
+    }
+    const auto packed_weight = packed ? weight : weight->permute({1, 0});
+    infinilm::runtime::Size rows = 1;
+    for (size_t dim = 0; dim + 1 < input->ndim(); ++dim) {
+        rows *= input->size(dim);
+    }
+    const auto input_view = input->view({rows, packed_weight->size(0)});
+    const auto output_view = output->view({rows, packed_weight->size(1)});
+    const auto device = runtime.device().type();
+    int k=packed_weight->size(0), n=packed_weight->size(1);
+    int id=(k==8192 && n==7392)?3223:(k==3696 && n==8192)?3223:(k==1024 && n==8192)?1458:(k==8192 && n==3072)?3242:0;
+    if (id && fminit && fmrun && infinilm::hygon::fm_capture && infinilm::hygon::enabled("FM_GEMM")
+        && input_view->is_contiguous() && output_view->is_contiguous() && input->dtype() == dtype
+        && packed_weight->dtype() == dtype && runtime.isGraphRecording() && packed && alpha==1.f && rows==16 && dtype==infinilm::runtime::DataType::kBFloat16 && packed_weight->stride(0)==n && packed_weight->stride(1)==1 && fminit(runtime.device().index()) == 0) {
+        int dev=runtime.device().index();
+        runtime.addGraphOperator(std::make_shared<FC>(
+          [rt=runtime.shared_from_this(),dev,n,k,id,x=FG(runtime,input_view),w=FG(runtime,packed_weight),y=FG(runtime,output_view)](){
+              if(fmrun(dev,x->data(),w->data(),const_cast<std::byte*>(y->data()),n,k,id,reinterpret_cast<void*>(rt->stream())))throw std::runtime_error("FM9G GEMM failed");
+          },true));
+    }else
+    infinilm::execution::submit<infini::ops::Gemm>(
+        runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+        infini::ops::Gemm::DefaultConfig(device), input_view, packed_weight,
+        std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{alpha},
+        std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, output_view);
+    INFINILM_TRACE_OP(Gemm, output_view);
+    if (bias) {
+        infinilm::execution::submit<infini::ops::Add>(
+            runtime, infini::ops::Add::DefaultConfig(device), output_view, *bias, output_view);
+        INFINILM_TRACE_OP(Add, output_view);
+    }
+    return output;
+}
+
+
+}
 namespace infinilm::quantization {
 
 NoneQuantization::NoneQuantization() : NoneQuantization(nlohmann::json()) {}
@@ -56,9 +114,9 @@ infinilm::runtime::Tensor NoneQuantization::forward(
     // Ascend path: weight was pre-packed to [IC, OC] in process_weights_after_loading.
     // Use linear_packed to skip the runtime permute({1,0}).
     if (weight_prepacked_) {
-        return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight), bias_opt, alpha, output_dtype_, true);
+        return infinilm::layers::linear::dense_fm(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight), bias_opt, alpha, output_dtype_, true);
     }
-    return infinilm::layers::linear::dense_projection(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
+    return infinilm::layers::linear::dense_fm(runtime, input_contiguous, static_cast<infinilm::runtime::Tensor>(weight->contiguous(runtime)), bias_opt, alpha, output_dtype_, false);
 }
 
 std::vector<SplitParam> NoneQuantization::split_params(
@@ -115,7 +173,22 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             permuted = source->permute({1, 0});
             pending = infinilm::runtime::Tensor::empty(runtime, permuted->shape(), permuted->dtype());
             pending->copy_from(runtime, permuted);
-            weight_it->second = pending;
+            // Only for exclusively owned, single-load device weights. Keep
+            // independent packed storage for reloadable and shared weights.
+            if (infinilm::hygon::enabled("INFINILM_FM_SINGLE_LOAD")
+                && runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+                && source->dtype() == infinilm::runtime::DataType::kBFloat16
+                && source->ndim() == 2 && source->is_contiguous()
+                && ((source->size(1) == 8192 && (source->size(0) == 7392 || source->size(0) == 3072))
+                    || (source->size(0) == 8192 && (source->size(1) == 3696 || source->size(1) == 1024)))) {
+                runtime.syncStream();
+                auto packed = source->view({source->size(1), source->size(0)});
+                packed->copy_from(runtime, pending);
+                runtime.syncStream();
+                weight_it->second = packed;
+            } else {
+                weight_it->second = pending;
+            }
             weight_prepacked_ = true;
         } catch (...) {
             const auto failure = std::current_exception();

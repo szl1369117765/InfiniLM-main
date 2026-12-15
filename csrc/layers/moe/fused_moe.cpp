@@ -90,6 +90,12 @@ infinilm::runtime::Tensor FusedMoE::forward(infinilm::runtime::Runtime &runtime,
     if (!hidden_states || hidden_states->device() != runtime.device() || !topk_output.topk_ids || topk_output.topk_ids->device() != runtime.device()) {
         throw std::invalid_argument("MoE inputs must belong to Runtime device");
     }
+    if (!runtime.isGraphRecording() && hidden_states->size(0)>16) {
+        MoeWorkspace prefill;
+        auto dispatched=dispatcher_->dispatch(runtime, hidden_states, topk_output, prefill);
+        auto projected=runner_->run(runtime, dispatched, weights, prefill);
+        return dispatcher_->combine(runtime, projected, prefill);
+    }
     auto dispatch_output = dispatcher_->dispatch(runtime, hidden_states, topk_output, workspace_);
     auto combine_input = runner_->run(runtime, dispatch_output, weights, workspace_);
     return dispatcher_->combine(runtime, combine_input, workspace_);

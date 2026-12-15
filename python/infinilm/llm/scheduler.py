@@ -45,7 +45,7 @@ class _SpeculativeCacheReservation:
     def permits_packed_direct_target(self, tables):
         self._assert_active()
         scheduler = self.ops._scheduler
-        owner_limit = 8 if scheduler.max_batch_size == 8 and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" else 3
+        owner_limit = scheduler.max_batch_size if scheduler.max_batch_size in (8, 16) and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" else 3
         if (not self.submitted or self.completed or self.scratch_pages
                 or not 1 <= len(self.rows) <= min(scheduler.max_batch_size, owner_limit)
                 or scheduler.enable_prefix_caching or not all(tables)
@@ -357,6 +357,10 @@ class Scheduler:
                     "chunked prefill"
                 )
             self.chunked_prefill_size = chunked_prefill_size
+        # Bound the waiting time for existing requests, even for a stream of new arrivals.
+        self._mtp_burst_limit = 8 if (self.max_batch_size == 16 and not self.chunked_prefill_size
+            and os.getenv("INFINILM_MTP_GRAPH_C8") == "1" and os.getenv("IND03_BURST") == "1") else 1
+        self._mtp_prefills = 0
         # Alternate prefill and decode when both phases have runnable work.
         self._last_batch_was_prefill = False
 
@@ -528,6 +532,9 @@ class Scheduler:
         has_running = self.running_queue.sync_q.qsize() > 0
         skip_waiting = (self.serial_requests and has_running) or (
             self._last_batch_was_prefill and (has_running or bool(ready_remote))
+            and (self._mtp_burst_limit == 1 or ready_remote or self.remote_kv_requests
+                 or self._mtp_prefills >= self._mtp_burst_limit
+                 or self.running_queue.sync_q.qsize() + self.waiting_queue.sync_q.qsize() > self.max_batch_size)
         )
 
         if not self.serial_requests:
@@ -812,6 +819,7 @@ class Scheduler:
         # Return prefill batch if any waiting requests were scheduled
         if scheduled_requests:
             is_prefill = True
+            self._mtp_prefills = self._mtp_prefills + 1 if self._last_batch_was_prefill else 1
             self._last_batch_was_prefill = True
             if self._nsa_owner_clock is not None:
                 self.cache_manager.validate_nsa_request_writes(

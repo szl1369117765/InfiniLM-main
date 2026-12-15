@@ -19,6 +19,63 @@ def _slice_hidden(tensors, start, length):
     return tuple(tensor.narrow(0, start, length) for tensor in tensors)
 
 
+
+class _HiddenBank:
+    """Hold completed immutable HC outputs and validate the bounds once per rank."""
+    __slots__ = ("wrapped", "native", "rows")
+    def __init__(self, wrapped, rows):
+        if len(wrapped) != 8 or any(len(t.shape)!=3 or t.shape[0]!=rows for t in wrapped):
+            raise RuntimeError("MTP hidden span requires all eight rank-local rows")
+        self.wrapped = wrapped
+        self.native = tuple(t._underlying for t in wrapped)
+        self.rows = rows
+
+    def span(self, start, length):
+        if start<0 or length<=0 or start>self.rows or length>self.rows-start:
+            raise RuntimeError("MTP hidden span exceeds its retained rows")
+        return _HiddenSpan(self,start,length)
+
+
+class _HiddenSpan:
+    # The normal path consumes rank-local tensors at the worker join. A single
+    # fallback owner, a non-worker join or a diagnostic can still iterate as usual.
+    __slots__ = ("bank", "start", "length")
+    def __init__(self,bank,start,length):
+        self.bank,self.start,self.length = bank,start,length
+    def __len__(self):
+        return len(self.bank.wrapped)
+    def __iter__(self):
+        return iter(_slice_hidden(self.bank.wrapped,self.start,self.length))
+    def __getitem__(self,index):
+        return _slice_hidden(self.bank.wrapped,self.start,self.length)[index]
+
+
+def _rank_segments(segments):
+    # This runs before forward_raw and its native clock. Preserve rank-major
+    # layout, owner order and every Tensor.narrow range check. No readback.
+    spans = tuple(segment.hidden for segment in segments)
+    if not all(type(s) is _HiddenSpan for s in spans):
+        return tuple(zip(*spans, strict=True))
+    bank=spans[0].bank
+    if not all(s.bank is bank for s in spans):
+        return tuple(zip(*spans, strict=True))
+    bounds=tuple((s.start,s.length) for s in spans)
+    if os.getenv("IND03_HC_NATIVE")=="1":
+        from infinilm.lib import _infinilm
+        return _infinilm._mtp_span_pack(bank.native,bounds)
+    return tuple(tuple(t.narrow(0,i,n) for i,n in bounds) for t in bank.native)
+
+
+def _bank_for(hidden, rows):
+    # External wrappers and reference test doubles retain the original path.
+    if not hidden or len(hidden)!=8:
+        return None
+    from infinilm._core.tensor import Tensor
+    if any(type(t) is not Tensor for t in hidden):
+        return None
+    return _HiddenBank(hidden,rows)
+
+
 @dataclass(frozen=True)
 class _DraftSeed:
     token: int
@@ -335,6 +392,11 @@ class _TargetTransaction:
 
     def _commit_draft_batch_with_seed(self, decisions, *, keep_seed_hidden=False):
         updates, segments, seed_owners = {}, [], []
+        bank = None
+        if (keep_seed_hidden and self.transport.graph_packed_draft and
+            self.verify_hidden is not None and len(decisions)>1 and
+            os.getenv("IND03_HC_SPANS")=="1"):
+            bank = _bank_for(self.verify_hidden,len(self.batch.rows))
         for index, (intent, table) in enumerate(
             zip(decisions, self.tables, strict=True)
         ):
@@ -348,7 +410,7 @@ class _TargetTransaction:
                 start = self.rows[begin].row.position
                 hidden, hidden_offset = self.verify_hidden, begin
             updates[intent.owner] = _DraftState(
-                _slice_hidden(hidden, hidden_offset + count - 1, 1),
+                (bank.span(hidden_offset+count-1,1) if bank is not None else _slice_hidden(hidden, hidden_offset + count - 1, 1)),
                 intent.next_anchor,
                 intent.retain_length,
             )
@@ -361,11 +423,17 @@ class _TargetTransaction:
             if inputs:
                 segments.append(
                     _DraftSegment(
-                        inputs, start, table, _slice_hidden(hidden, hidden_offset, len(inputs))
+                        inputs, start, table, (bank.span(hidden_offset,len(inputs)) if bank is not None else _slice_hidden(hidden, hidden_offset, len(inputs)))
                     )
                 )
                 seed_owners.append(intent.owner if seed_next else None)
 
+        # Group independent owners by span length to reuse shape-specific graphs.
+        # Move each owner together with its page table and retained hidden slice.
+        if keep_seed_hidden and len(segments)>1 and os.getenv("IND03_SORT_DRAFT")=="1":
+            order=sorted(range(len(segments)),key=lambda i:len(segments[i].tokens))
+            segments=[segments[i] for i in order]
+            seed_owners=[seed_owners[i] for i in order]
         if segments and (any(seed_owners) or not self.transport.draft_cache_only):
             return_hidden = keep_seed_hidden and any(owner is not None for owner in seed_owners)
             ids, hidden = self.transport._forward_draft_segments(
@@ -382,12 +450,13 @@ class _TargetTransaction:
                         "Packed Draft seed requires the complete HC span from every rank"
                     )
             offset = 0
+            seed_bank = _bank_for(hidden,total_rows) if return_hidden and bank is not None else None
             for owner, token, segment in zip(seed_owners, ids, segments, strict=True):
                 offset += len(segment.tokens)
                 if owner is not None:
                     state = updates[owner]
                     page_count = (state.position - 1) // self.transport.page_size + 1
-                    seed_hidden = _slice_hidden(hidden, offset - 1, 1) if return_hidden else ()
+                    seed_hidden = (seed_bank.span(offset-1,1) if seed_bank is not None else _slice_hidden(hidden, offset - 1, 1) if return_hidden else ())
                     state.seed = _DraftSeed(token, seed_hidden, segment.table[:page_count])
         else:
             # The native output-free policy accepts only a single span.
@@ -771,7 +840,7 @@ class _V4Transport:
             top_k=1,
             return_draft_hidden_states=return_hidden,
             rollback_v4_cache=rollback,
-            target_hidden_states_by_rank=draft_hidden,
+            target_hidden_states_by_rank=(tuple(draft_hidden) if type(draft_hidden) is _HiddenSpan else draft_hidden),
             **({"mtp_draft_cache_only": True} if cache_only else {}),
             **(
                 {"mtp_eager_c3_draft_repair_cache_only": True}
@@ -871,9 +940,13 @@ class _V4Transport:
         return hidden
 
     def _forward_draft_segments(
-        self, segments, *, return_hidden, worker_join=False, cache_only=False
+        self, segments, *, return_hidden, worker_join=False, cache_only=False,
+        fresh_cache=False
     ):
-        if cache_only:
+        if fresh_cache:
+            if not cache_only or return_hidden or worker_join or len(segments)<2:
+                raise ValueError("Packed fresh NextN requires output-free rank-local HC")
+        elif cache_only:
             if (
                 not worker_join
                 or return_hidden
@@ -915,12 +988,7 @@ class _V4Transport:
         if worker_join:
             # The C3 optimizations join rank-local HC on the Draft worker.
             hidden_input = {
-                "target_hidden_segments_by_rank": tuple(
-                    zip(
-                        *(segment.hidden for segment in segments),
-                        strict=True,
-                    )
-                )
+                "target_hidden_segments_by_rank": _rank_segments(segments)
             }
         else:
             hidden_input = {
@@ -936,10 +1004,11 @@ class _V4Transport:
             cu_seqlens=core.from_list(cumulative, dtype=core.int32),
             block_tables=block_tables,
             slot_mapping=core.from_list(slots, dtype=core.int64),
-            sample_all_positions=False,
+            sample_all_positions=fresh_cache,
             top_k=1,
             return_draft_hidden_states=return_hidden,
             **hidden_input,
+            **({"mtp_graph_fresh_prefill": True} if fresh_cache else {}),
             **({"mtp_draft_cache_only": True} if cache_only else {}),
             **self._host_metadata_options(),
         )
@@ -1094,6 +1163,20 @@ class _V4Transport:
             )
         anchors, hidden = self._decode(result, count)
         anchors = list(anchors)
+        packed_write = (graph_cache_only and self.graph_packed_draft and self.packed_owner_limit in (8,16)
+            and 2 <= count <= self.packed_owner_limit and len(tokens) <= 8192
+            and not self._host_metadata_options() and hidden is not None and len(hidden) == 8
+            and all(65 <= b-a <= 1024 for a,b in zip(offsets,offsets[1:]))
+            and os.getenv("IND03_DRAFT_SWA_ONLY") == "1"
+            and os.getenv("IND03_DRAFT_PREFILL_PACK") == "1")
+        if packed_write:
+            # Token t+1 consumes the target HC at t. Retain the last HC
+            # separately for the first proposal, exactly as in serial writes.
+            segments = tuple(_DraftSegment(tuple(tokens[a+1:b]), 0, tuple(table),
+                _slice_hidden(hidden,a,b-a-1))
+                for a,b,table in zip(offsets,offsets[1:],tables))
+            self._forward_draft_segments(segments,return_hidden=False,
+                                         cache_only=True,fresh_cache=True)
         for index, (owner, table) in enumerate(zip(owners, tables)):
             start, end = offsets[index : index + 2]
             if sampling is not None and sampling[index] is not None:
@@ -1105,7 +1188,7 @@ class _V4Transport:
                     count=1,
                 )
                 anchors[index] = sampling[index].select(logits[0])
-            if end - start > 1:
+            if not packed_write and end - start > 1:
                 self._write_draft_cache(
                     tokens[start + 1 : end],
                     0,
@@ -2010,7 +2093,7 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
     )
     # Native direct verification requires these constants to be prepared at
     # Target construction. Keep protected verification when they are disabled.
-    graph_c8 = config.max_batch_size == 8 and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
+    graph_c8 = config.max_batch_size in (8,16) and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
     if graph_c8 and getattr(target_engine, "mtp_graph_batch8_version", 0) != 1:
         raise RuntimeError("Packed C8 MTP requires the native batch-8 Graph extension")
     graph_direct_available = (
@@ -2182,7 +2265,7 @@ def create_deepseek_v4_mtp_transport(config, target_engine, device):
         graph_batched_direct_draft_repair=graph_batched_direct_draft_repair,
         graph_packed_direct_available=c3_graph or (graph_c8 and graph_direct_available),
         graph_packed_draft=graph_packed_draft,
-        packed_owner_limit=8 if graph_c8 else 3,
+        packed_owner_limit=config.max_batch_size if graph_c8 else 3,
         graph_single_direct_available=graph_direct_available
         and config.max_batch_size == 1,
         eager_packed_direct_available=eager_packed_direct_available,

@@ -461,7 +461,8 @@ class VideoNSAProcessor(InfinilmProcessor):
                                 infinicore.from_torch(bound)
                             )
                             mm_data.setdefault("image_req_ids", []).append(req_id)
-                            if pixel_values_videos is not None:
+                            # Image and video bounds both feed the native mixed-attention mask.
+                            if pixel_values is not None or pixel_values_videos is not None:
                                 for start, end in bound.squeeze(0).tolist():
                                     if end > start:
                                         packed_start = seq_offsets[-2] + int(start)

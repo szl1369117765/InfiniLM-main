@@ -89,7 +89,7 @@ class EngineConfig:
             or (
                 self.max_batch_size not in (1, 2, 3)
                 and not (
-                    self.max_batch_size == 8 and self.enable_graph
+                    self.max_batch_size in (8, 16) and self.enable_graph
                     and self.device == "hygon"
                     and self.tensor_parallel_size == 8
                     and os.getenv("INFINILM_MTP_GRAPH_C8") == "1"
@@ -110,7 +110,7 @@ class EngineConfig:
             raise ValueError(
                 "classic DeepSeek V4 MTP requires a Draft and paged-attn "
                 "with 256-token pages, 1-3 requests, 1-3 draft tokens, local KV, "
-                "and TP expert placement unless opt-in TP8 Graph C8 is enabled"
+                "and TP expert placement unless opt-in TP8 Graph C8 or C16 is enabled"
             )
         lengths = self.nextn_branch_draft_lengths
         execution = self.nextn_branch_execution

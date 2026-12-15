@@ -137,7 +137,7 @@ runtime::Tensor run_routed_experts(runtime::Runtime &runtime, const runtime::Ten
         && weights.down()->size(2) == 256
         && (routed_scale ? weights.down()->size(0) == 256 && routing.weights->size(1) == 6
                          : weights.down()->size(0) == 1 && routing.weights->size(1) == 1);
-    if (decode_tile_rows && grouped_shape && rows > decode_tile_rows && rows <= 32) {
+    if (decode_tile_rows && grouped_shape && rows > decode_tile_rows && rows <= 64) {
         // Balance independent token rows so every tile fits the decode expert
         // kernel, including the smaller tail of a partially filled batch.
         const size_t tile_count = (rows + decode_tile_rows - 1) / decode_tile_rows;

@@ -45,7 +45,20 @@ PYBIND11_MODULE(_benchmark_native,m){
  })
  .def("mla",[](Session&s,Tensor q,Tensor cache,Tensor ids,Tensor lengths,Tensor sink,
               std::optional<Tensor> extra,std::optional<Tensor> extra_ids,std::optional<Tensor> extra_len,int64_t page,double scale,Tensor out){
-  s.call<infini::ops::DeepseekV4SparseMla>(q,cache,ids,lengths,sink,extra,extra_ids,extra_len,page,scale,out);
+
+  // Preserve global page ids and the entire cache. Tile only the query axis.
+  const size_t rows=q->size(0), tile=2048;
+  if(rows<=tile || q->size(1)!=64){s.call<infini::ops::DeepseekV4SparseMla>(q,cache,ids,lengths,sink,extra,extra_ids,extra_len,page,scale,out);return;}
+  for(size_t start=0;start<rows;start+=tile){
+    size_t len=std::min(tile,rows-start);
+    auto cut=[&](Tensor t){return t->narrow({{0,start,len}});};
+    auto opt=[&](std::optional<Tensor> t)->std::optional<Tensor>{
+       if(t) return cut(*t);
+       return std::nullopt;
+    };
+    s.call<infini::ops::DeepseekV4SparseMla>(cut(q),cache,cut(ids),cut(lengths),
+        sink,extra,opt(extra_ids),opt(extra_len),page,scale,cut(out));
+  }
  })
  .def("conv",[](Session&s,Tensor x,Tensor w,Tensor state,Tensor bias,Tensor indices,Tensor out){
   s.call<infini::ops::CausalConv1d>(x,w,state,std::optional<Tensor>{bias},std::optional<Tensor>{},std::optional<Tensor>{},std::optional<Tensor>{indices},out,std::optional<Tensor>{});

@@ -45,8 +45,12 @@ infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
         std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
         topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
         borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
-        independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
-        independent->copy_from(runtime, borrowed);
+        if (runtime.isGraphRecording() || flattened->size(0)>16) {
+            independent = borrowed;
+        } else {
+            independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
+            independent->copy_from(runtime, borrowed);
+        }
         result = independent->view({shape[0], shape[1], shape[2]});
         if (!runtime.isGraphRecording()) {
             runtime.syncStream();

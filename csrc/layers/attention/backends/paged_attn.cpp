@@ -1,3 +1,11 @@
+#include "execution/graph/graph.hpp"
+#include <cstdlib>
+#include "layers/attention/hygon/profile.hpp"
+extern "C" int longinit(int) __attribute__((weak));
+extern "C" int longatt(int,const void*,const void*,const void*,void*,const void*,const void*,int,int,float,void*,int) __attribute__((weak));
+extern "C" int fma16(const void*,const void*,const void*,void*,const void*,const void*,int,int,float,void*) __attribute__((weak));
+using FG=infinilm::execution::graph::GraphTensor;
+using FC=infinilm::execution::graph::RecordedCall;
 #include "paged_attn.hpp"
 #include "../../../execution/submit.hpp"
 #include "../attention_checks.hpp"
@@ -64,6 +72,24 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             throw std::invalid_argument("Paged prefill maximum length exceeds int64");
         }
         const auto max_seqlen_k = block_width * page_size;
+        // Fresh Qwen requests only. No prefix sharing or chunked prefill in this profile.
+        const char *fresh = std::getenv("INFINI_Q9_FRESH_PREFILL");
+        if (fresh && std::string(fresh) == "1"
+            && runtime.device().type() == infinilm::runtime::Device::Type::kHygon
+            && query->dtype() == key->dtype() && key->dtype() == value->dtype()
+            && (query->dtype() == infinilm::runtime::DataType::kBFloat16
+                || query->dtype() == infinilm::runtime::DataType::kFloat16)
+            && key->size(0) == seq_len && value->size(0) == seq_len
+            && input_offsets.value()->data() == cu_seqlens.value()->data()) {
+        infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
+            runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
+            infini::ops::Config::Automatic(),
+            query, key, value, input_offsets.value(), input_offsets.value(),
+            std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{},
+            static_cast<int64_t>(seq_len), static_cast<int64_t>(seq_len),
+            0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
+            attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
+        } else {
         infinilm::execution::submit<infini::ops::FlashAttnVarlenFunc>(
             runtime, infinilm::execution::RecordingPolicy::DeviceOnly,
             infini::ops::Config::Automatic(),
@@ -72,6 +98,7 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
             static_cast<int64_t>(seq_len), static_cast<int64_t>(max_seqlen_k),
             0.0, std::optional<double>{scale_}, true, layer.window_size(), 0.0, false, false,
             attn_output, std::optional<infinilm::runtime::Tensor>{}, std::optional<infinilm::runtime::Tensor>{});
+        }
         INFINILM_TRACE_OP(MultiheadAttentionVarlen, attn_output);
     } else {
         ASSERT(query->ndim() == 3 && attn_output->shape() == query->shape());
@@ -81,6 +108,31 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         const auto kv_bound = infinilm::layers::attention::detail::check_kvcache(
             runtime, kv_output, kv_query, k_total, v_total, total_sequence_lengths.value(), block_tables.value(),
             std::nullopt, attn_metadata.logical_kv_upper_bound);
+        using DT = infinilm::runtime::DataType;
+        const auto &table = block_tables.value();
+        const int dev = runtime.device().index();
+        const auto width = table->size(1);
+        const bool small = width == 1 && fma16 && infinilm::hygon::enabled("FM_SHORT_256");
+        const int mode = infinilm::hygon::split_mode();
+        if (infinilm::hygon::fm_capture && runtime.isGraphRecording() && unsigned(dev) < 8
+            && seq_len == 16 && num_heads_ == 8 && num_kv_heads_ == 8 && value_head_dim == 128
+            && head_dim_ == 128 && kv_window.size() == 2 && kv_window[0] < 0
+            && table->is_contiguous() && table->dtype() == DT::kInt32 && width >= 1 && width <= 32
+            && query->dtype() == DT::kBFloat16 && query->stride(1) == 128 && query->stride(2) == 1
+            && k_total->size(1) == 256 && k_total->size(2) == 8 && k_total->size(3) == 128
+            && k_total->is_contiguous() && v_total->is_contiguous() && k_total->shape() == v_total->shape()
+            && k_total->dtype() == DT::kBFloat16 && v_total->dtype() == DT::kBFloat16
+            && total_sequence_lengths.value()->is_contiguous() && total_sequence_lengths.value()->dtype() == DT::kInt32
+            && (small || (mode >= 0 && longinit && longatt && longinit(dev) == 0))) {
+            runtime.addGraphOperator(std::make_shared<FC>(
+               [dev,mode,small,rt=runtime.shared_from_this(),q=FG(runtime,query),k=FG(runtime,k_total),v=FG(runtime,v_total),
+               y=FG(runtime,attn_output),l=FG(runtime,total_sequence_lengths.value()),t=FG(runtime,block_tables.value()),sc=scale_](){
+                 if (small ? fma16(q->data(),k->data(),v->data(),const_cast<std::byte*>(y->data()),l->data(),t->data(),q->stride(0),t->stride(0),sc,reinterpret_cast<void*>(rt->stream()))
+                           : longatt(dev,q->data(),k->data(),v->data(),const_cast<std::byte*>(y->data()),l->data(),t->data(),q->stride(0),t->stride(0),sc,reinterpret_cast<void*>(rt->stream()),mode))
+                     throw std::runtime_error("FM9G attention launch failed");
+               },true));
+            return attn_output->view({1,seq_len,num_heads_*value_head_dim});
+        }
         infini::ops::FlashAttnWithKvcacheConfig kv_config(kv_bound);
         kv_config.set_implementation_index(infini::ops::Config::kAutomaticImplementation);
         const std::optional<infinilm::runtime::Tensor> kv_none;
@@ -109,6 +161,10 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> PagedAttentionI
     const auto &paged_mapping = slot_mapping;
     const auto paged_config = infinilm::execution::paged_cache_checks::validate(
         runtime, k_cache_layer, v_cache_layer, key, value, paged_mapping);
+    if (runtime.isGraphRecording() && infinilm::hygon::written_key
+        && key->data() == infinilm::hygon::written_key) {
+        return {k_cache_layer, v_cache_layer};
+    }
     if (paged_config) {
         const auto paged_tokens = paged_mapping->size(0);
         const infini::ops::Tensor paged_scale{nullptr, {1}, infinilm::runtime::DataType::kFloat32, runtime.device()};

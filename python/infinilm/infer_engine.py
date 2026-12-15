@@ -423,7 +423,9 @@ class InferEngine(_infinilm.InferEngine):
                     else None
                 ),
             }
-        if target_hidden_segments_by_rank is not None:
+        if isinstance(target_hidden_segments_by_rank, _infinilm._MtpHiddenPack):
+            mtp_arguments["target_hidden_segments_by_rank"] = target_hidden_segments_by_rank
+        elif target_hidden_segments_by_rank is not None:
             mtp_arguments["target_hidden_segments_by_rank"] = tuple(
                 tuple(unwrap_tensor(tensor) for tensor in rank_segments)
                 for rank_segments in target_hidden_segments_by_rank

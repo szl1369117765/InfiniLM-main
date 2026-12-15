@@ -6,6 +6,13 @@
 
 namespace py = pybind11;
 
+
+namespace infinilm::engine {
+struct MtpHiddenPack {
+    std::vector<std::vector<infinilm::runtime::Tensor>> by_rank;
+};
+}  // namespace infinilm::engine
+
 namespace infinilm::engine::distributed {
 
 inline void bind_dist_config(py::module &m) {
@@ -345,7 +352,11 @@ inline void bind_infer_engine(py::module &m) {
                         input.target_hidden_states_by_rank =
                             py::cast<std::vector<infinilm::runtime::Tensor>>(item.second);
                     } else if (key == "target_hidden_segments_by_rank" && !item.second.is_none()) {
-                        input.target_hidden_segments_by_rank = py::cast<std::vector<std::vector<infinilm::runtime::Tensor>>>(item.second);
+                        if (py::isinstance<infinilm::engine::MtpHiddenPack>(item.second)) {
+                            input.target_hidden_segments_by_rank = py::cast<const infinilm::engine::MtpHiddenPack &>(item.second).by_rank;
+                        } else {
+                            input.target_hidden_segments_by_rank = py::cast<std::vector<std::vector<infinilm::runtime::Tensor>>>(item.second);
+                        }
                     }
                 }
 

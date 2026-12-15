@@ -1,3 +1,9 @@
+#include "execution/graph/graph.hpp"
+#include "runtime/runtime.hpp"
+#include "layers/attention/hygon/profile.hpp"
+extern "C" int fm_rotary_cache(void*,const void*,const void*,const void*,const void*,const void*,const void*,void*,long,int,int,int,void*) __attribute__((weak));
+using FG=infinilm::execution::graph::GraphTensor;
+using FC=infinilm::execution::graph::RecordedCall;
 #include "attention.hpp"
 #include "../../execution/submit.hpp"
 #include "../../global_state/forward_context.hpp"
@@ -215,8 +221,51 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     }
 
     // 4. Apply RoPE to QK
-    rotary_emb_->forward(*forward_context.runtime, q_reshaped, pos_ids_for_rope, true);
-    rotary_emb_->forward(*forward_context.runtime, k_reshaped, pos_ids_for_rope, true);
+    auto& rt=*forward_context.runtime;
+    using DT = infinilm::runtime::DataType;
+    auto record_fused = [&]() -> bool {
+        if (!infinilm::hygon::fm_capture || infinilm::hygon::split_mode() < 0 || !fm_rotary_cache
+            || !rt.isGraphRecording() || seq_len != 16 || num_attention_heads_ != 8
+            || num_key_value_heads_ != 8 || head_dim_ != 128 || !forward_context.attn_metadata.slot_mapping
+            || !forward_context.attn_metadata.total_sequence_lengths
+            || forward_context.attn_metadata.total_sequence_lengths.value()->numel() != 16
+            || layer_idx_ >= forward_context.kv_cache_vec.size()) return false;
+        auto co = rotary_emb_->cos_cache(), si = rotary_emb_->sin_cache();
+        auto kv = forward_context.kv_cache_vec.at(layer_idx_);
+        auto slot = forward_context.attn_metadata.slot_mapping.value();
+        auto pos = pos_ids_for_rope;
+        auto valid_index = [](const auto &v) {
+            return v && (v->dtype() == DT::kInt32 || v->dtype() == DT::kInt64)
+                   && v->numel() == 16 && v->is_contiguous();
+        };
+        auto valid_view = [&](const auto &v) {
+            return v->dtype() == DT::kBFloat16 && v->size(1) == 8 && v->size(2) == 128
+                   && v->stride(0) == q_reshaped->stride(0) && v->stride(1) == 128 && v->stride(2) == 1;
+        };
+        if (!valid_index(slot) || !valid_index(pos) || !valid_view(q_reshaped)
+            || !valid_view(k_reshaped) || !valid_view(v_reshaped) || !kv || !kv->is_contiguous()
+            || kv->dtype() != DT::kBFloat16 || kv->ndim() != 5 || kv->size(0) != 2
+            || kv->size(1) != 512 || kv->size(2) != 256 || kv->size(3) != 8 || kv->size(4) != 128
+            || !co || !si || co->ndim() != 2 || co->size(1) < 64 || co->shape() != si->shape()
+            || co->stride(0) != si->stride(0) || co->stride(1) != 1 || si->stride(1) != 1
+            || co->dtype() != si->dtype() || (co->dtype() != DT::kBFloat16 && co->dtype() != DT::kFloat32))
+            return false;
+        int f = (co->dtype() == DT::kFloat32) + 2*(pos->dtype() == DT::kInt64) + 4*(slot->dtype() == DT::kInt64);
+        rt.addGraphOperator(std::make_shared<FC>([o=rt.shared_from_this(),f,
+            q1=FG(rt,q_reshaped),k1=FG(rt,k_reshaped),v1=FG(rt,v_reshaped),c1=FG(rt,co),s1=FG(rt,si),p1=FG(rt,pos),j1=FG(rt,slot),ca=FG(rt,kv)](){
+           if(fm_rotary_cache(const_cast<std::byte*>(q1->data()),k1->data(),v1->data(),c1->data(),s1->data(),p1->data(),j1->data(),
+             const_cast<std::byte*>(ca->data()),ca->stride(0),q1->stride(0),c1->stride(0),f,reinterpret_cast<void*>(o->stream())))
+               throw std::runtime_error("fused QKV failed");
+        },true));
+        return true;
+    };
+    const bool fused = record_fused();
+    infinilm::hygon::ScopedValue<const void *> written(infinilm::hygon::written_key,
+                                                      fused ? k_reshaped->data() : nullptr);
+    if (!fused) {
+        rotary_emb_->forward(rt, q_reshaped, pos_ids_for_rope, true);
+        rotary_emb_->forward(rt, k_reshaped, pos_ids_for_rope, true);
+    }
 
     // 5. Attn Backend calculate
     auto attn_output = attn_->forward(q_reshaped, k_reshaped, v_reshaped, forward_context);

@@ -113,7 +113,7 @@ LayerPagedCache allocate_layer_paged_cache(runtime::Runtime &rt, size_t full_blo
     const auto page_tokens = kV4PageSize / ratio;
     cache.compressed = zeros(rt, full_blocks, align(page_tokens * kV4FlashMlaWidth, kFlashMlaAlignment),
                              DataType::kUInt8);
-    const size_t ring = compressor_ring_rows(ratio, classic_mtp_target);
+    const size_t ring = (classic_mtp_target && ratio==128) ? 136 : compressor_ring_rows(ratio, classic_mtp_target);
     cache.compressor_ring_size = ring;
     const size_t coeff = ratio == 4 ? 2 : 1;
     if (swa_blocks > std::numeric_limits<size_t>::max() / ring - 2) {
@@ -205,7 +205,7 @@ void clone_cache_pages(
             throw std::invalid_argument("Invalid V4 cache page clone compression ratio");
         }
         const auto ring = layer.compressor_ring_size;
-        if (ring != compressor_ring_rows(ratio, false) && ring != compressor_ring_rows(ratio, true)) {
+        if (!(ratio == 128 && ring == 136) && ring != compressor_ring_rows(ratio, false) && ring != compressor_ring_rows(ratio, true)) {
             throw std::invalid_argument("Invalid V4 cache page clone compressor ring");
         }
         if (page_count > std::numeric_limits<size_t>::max() / ring - 2) {

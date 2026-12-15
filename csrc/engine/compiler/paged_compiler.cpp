@@ -1,3 +1,4 @@
+#include "layers/attention/hygon/profile.hpp"
 #include "paged_compiler.hpp"
 #include "../../utils.hpp"
 #include "paged_decode_bucket.hpp"
@@ -120,8 +121,10 @@ PagedCompiler::PagedCompiler(const std::shared_ptr<InfinilmModel> &model,
     if (max_batch_size == 0) {
         return;
     }
+    const bool limited = runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
+        && max_batch_size == 16 && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES");
     auto append_batch_size = [&](size_t batch_size) {
-        if (batch_size <= max_batch_size) {
+        if (batch_size <= max_batch_size && (!limited || batch_size == 4 || batch_size == 8 || batch_size == 16)) {
             decode_batch_sizes_.push_back(batch_size);
         }
     };
@@ -157,6 +160,11 @@ void PagedCompiler::compile() {
         const bool has_mamba_state = has_mamba_cache(forward_context);
 
         const auto &model_config = model_->get_model_config();
+        const bool fm = model_config && runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
+            && model_config->get_or<std::string>("model_type", "") == "fm9g7b"
+            && model_config->get_or<size_t>("hidden_size", 0) == 8192
+            && model_config->get_dtype() == infinilm::runtime::DataType::kBFloat16;
+        infinilm::hygon::ScopedValue<bool> capture(infinilm::hygon::fm_capture, fm);
         if (decode_batch_sizes_.empty()) {
             return;
         }
@@ -268,8 +276,10 @@ void PagedCompiler::compile() {
                 barrier_->wait();
                 (void)model_->forward(input, forward_context_);
                 runtime_.syncStream();
+                barrier_->wait();
                 GraphRecordingGuard recording{runtime_};
                 auto output = model_->forward(input, forward_context_);
+                barrier_->wait();
                 auto graph = recording.finish();
                 barrier_->wait();
 
@@ -289,6 +299,16 @@ void PagedCompiler::compile() {
                 capture_decode(b, nblocks, candidate_holder, 0));
         }
 
+        // Each bucket has a separate graph, but all graph replays are serialized.
+        if (fm && nblocks >= 32 && max_batch_size == 16 && paged_config->block_size() == 256
+            && candidate_decode.count(std::make_pair(size_t(16), size_t(0)))) {
+            for (size_t width : {1, 8, 20, 24, 28, 32}) {
+                if (width == 1 ? !infinilm::hygon::enabled("FM_SHORT_256") : infinilm::hygon::split_mode() < 0)
+                    continue;
+                candidate_decode.emplace(std::make_pair(size_t(16), width * 256),
+                                         capture_decode(16, width, candidate_holder, 0));
+            }
+        }
         const auto finite_profile = make_finite_paged_decode_profile(
             *paged_config, model_config.get(), model_->supports_kv_only_prepare(),
             runtime_.device().type(), graph_config_);
@@ -298,7 +318,7 @@ void PagedCompiler::compile() {
                     continue;
                 }
                 for (size_t bound : {size_t{256}, size_t{512}}) {
-                    candidate_decode.emplace(
+            candidate_decode.emplace(
                         std::make_pair(b, bound),
                         capture_decode(b, bound / kBoundedDecodePageSize,
                                        candidate_holder, bound));
@@ -395,6 +415,26 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             return {nullptr, nullptr};
         }
         selected_result = &general_result->second;
+        if (batch_size == 16 && logical_bound == 0 && (infinilm::hygon::enabled("FM_SHORT_256") || infinilm::hygon::split_mode() >= 0) && model_->get_model_config() && model_->get_model_config()->get_or<std::string>("model_type", "") == "fm9g7b" && paged_config->block_size()==256 &&
+           is_cpu_contiguous_tensor(input.total_sequence_lengths,infinilm::runtime::DataType::kInt32,{batch_size}) &&
+           runtime_block_tables->is_contiguous() && runtime_block_tables->device().type()==infinilm::runtime::Device::Type::kCpu){
+            auto lens = reinterpret_cast<const int32_t*>(input.total_sequence_lengths.value()->data());
+            int hi=*std::max_element(lens,lens+16);
+            if (*std::min_element(lens, lens + 16) >= 1 && hi <= 8192) {
+                required_pages = (size_t(hi) + 255) / 256;
+                if (required_pages <= block_per_req) {
+                    for (size_t width : {1, 8, 20, 24, 28, 32}) {
+                        if (width < required_pages) continue;
+                        auto it = compiled_map_decode_.find(std::make_pair(batch_size, width * 256));
+                        if (it == compiled_map_decode_.end()) continue;
+                        selected_result = &it->second;
+                        use_short_decode_graph = true;
+                        break;
+                    }
+                }
+        }
+        }
+
 
         if (logical_bound == 0 && batch_size == 1
             && compiled_short_decode_b1_.has_value()) {
@@ -477,7 +517,12 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
 
         auto &graph_block_tables = graph_input.block_tables.value();
-        if (use_short_decode_graph) {
+        if(use_short_decode_graph && batch_size==16){
+            runtime_.setDeviceMemoryAsync(graph_block_tables->data(),0xFF,graph_block_tables->nbytes(),runtime_.stream());
+            for(size_t row=0;row<batch_size;++row)
+                runtime_.memcpyH2D(graph_block_tables->data()+row*compiled_block_per_req*sizeof(int32_t),
+                   runtime_block_tables->data()+row*block_per_req*sizeof(int32_t),required_pages*sizeof(int32_t),false);
+        }else if (use_short_decode_graph) {
             runtime_.setDeviceMemoryAsync(graph_block_tables->data(), 0xFF,
                                           graph_block_tables->nbytes(), runtime_.stream());
             runtime_.memcpyH2D(

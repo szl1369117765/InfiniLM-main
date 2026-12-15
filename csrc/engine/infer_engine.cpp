@@ -1,3 +1,5 @@
+#include <cstring>
+#include "layers/attention/hygon/profile.hpp"
 #include "infer_engine.hpp"
 #include "../cache/kv_cache.hpp"
 #include "../config/config_factory.hpp"
@@ -514,13 +516,22 @@ InferEngine::Input::to_model_input(
             total_sequence_lengths, "total_sequence_lengths");
     }
 
+    // A fresh batch has identical query and KV prefix sums for every request.
+    // Check the CPU metadata before upload to avoid a per-layer device sync.
+    auto query_offsets = to_device(input_offsets);
+    const bool fresh = is_prefill && infinilm::hygon::enabled("INFINI_Q9_FRESH_PREFILL")
+        && input_offsets && cu_seqlens && (*input_offsets)->shape() == (*cu_seqlens)->shape()
+        && (*input_offsets)->device().type() == infinilm::runtime::Device::Type::kCpu
+        && (*cu_seqlens)->device().type() == infinilm::runtime::Device::Type::kCpu
+        && (*input_offsets)->is_contiguous() && (*cu_seqlens)->is_contiguous()
+        && std::memcmp((*input_offsets)->data(), (*cu_seqlens)->data(), (*input_offsets)->nbytes()) == 0;
     infinilm::InfinilmModel::Input input = {
         to_device(input_ids), // @todo: on device in the future
         to_device(position_ids),
         to_device(past_sequence_lengths), // @todo: on device in the future
         to_device(total_sequence_lengths),
-        to_device(input_offsets),
-        to_device(cu_seqlens),
+        query_offsets,
+        fresh ? query_offsets : to_device(cu_seqlens),
         to_device(block_tables),
         to_device(slot_mapping),
         to_device(mamba_init_state_indices),
@@ -712,9 +723,13 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
     const auto &rank_hidden = input.target_hidden_states_by_rank;
     const auto &rank_segments = input.target_hidden_segments_by_rank;
     const bool c3_draft_repair_cache_only = input.mtp_draft_cache_only && rank_segments.has_value();
+    const bool packed_fresh_write = input.mtp_graph_fresh_prefill && input.mtp_draft_cache_only
+        && !input.mtp_eager_c3_draft_repair_cache_only && !rank_segments && rank_hidden
+        && workers_.size()==8 && env_enabled("IND03_DRAFT_SWA_ONLY")
+        && env_enabled("IND03_DRAFT_PREFILL_PACK");
     if (input.mtp_graph_direct_commit) {
         const auto capacity = paged ? paged->max_batch_size() : 0;
-        const bool packed_graph = (capacity == 3 || (capacity == 8 && env_enabled("INFINILM_MTP_GRAPH_C8")))
+        const bool packed_graph = (capacity == 3 || ((capacity == 8 || capacity == 16) && env_enabled("INFINILM_MTP_GRAPH_C8")))
             && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
         size_t owners = capacity;
         if (packed_graph && input.input_offsets && *input.input_offsets
@@ -793,9 +808,10 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
         // initial Target head selection or the initial output-free Draft write.
         const auto *paged = dynamic_cast<const cache::PagedKVCacheConfig *>(cache_config_.get());
         const auto capacity = paged ? paged->max_batch_size() : 0;
-        const bool packed_graph = (capacity == 3 || (capacity == 8 && env_enabled("INFINILM_MTP_GRAPH_C8")))
+        const bool packed_graph = (capacity == 3 || ((capacity == 8 || capacity == 16) && env_enabled("INFINILM_MTP_GRAPH_C8")))
             && env_enabled("INFINILM_MTP_GRAPH_C3_DRAFT_PACKED");
-        const auto max_owners = packed_graph && input.mtp_last_logits ? capacity : 1u;
+        const auto max_owners = packed_graph && (input.mtp_last_logits ||
+            (packed_fresh_write && (capacity==8 || capacity==16))) ? capacity : 1u;
         if (!enable_graph_compiling_ || communication_group_.get_dist_config().pp_size != 1
             || !paged || (capacity != 1 && !packed_graph)
             || (input.mtp_last_logits && !classic_mtp_target_)
@@ -912,11 +928,20 @@ InferEngine::Output InferEngine::forward(const InferEngine::Input &original) {
         if (!input.input_ids || !*input.input_ids || !offsets || !*offsets ||
             (*offsets)->device().type() != Device::Type::kCpu ||
             (*offsets)->dtype() != DataType::kInt32 || !(*offsets)->is_contiguous() ||
-            (*offsets)->ndim() != 1 || (*offsets)->size(0) != 2) {
-            throw std::invalid_argument("Classic NextN cache-only requires one span with CPU int32 offsets");
+            (*offsets)->ndim() != 1 || (*offsets)->size(0)<2 ||
+            ((*offsets)->size(0)!=2 && !packed_fresh_write)) {
+            throw std::invalid_argument("Classic NextN cache-only requires validated CPU int32 offsets");
         }
         const auto *bounds = reinterpret_cast<const int32_t *>((*offsets)->data());
-        if (bounds[0] != 0 || bounds[1] <= 0 || static_cast<size_t>(bounds[1]) != (*input.input_ids)->numel()
+        const auto nspans = (*offsets)->size(0)-1;
+        if (nspans>1) {
+            if ((*input.input_ids)->numel()>8192)
+                throw std::invalid_argument("Packed fresh Draft exceeds its row budget");
+            for (size_t i=0;i<nspans;++i)
+                if (bounds[i+1]-bounds[i]<64 || bounds[i+1]-bounds[i]>1023)
+                    throw std::invalid_argument("Packed fresh Draft span is outside the supported range");
+        }
+        if (bounds[0] != 0 || bounds[nspans] <= 0 || static_cast<size_t>(bounds[nspans]) != (*input.input_ids)->numel()
             || (input.mtp_eager_c3_draft_repair_cache_only && bounds[1] != 1)) {
             throw std::invalid_argument("Classic NextN cache-only offsets must cover all input tokens");
         }

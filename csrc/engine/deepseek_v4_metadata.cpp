@@ -12,6 +12,10 @@
 #include <utility>
 
 namespace infinilm::engine {
+DeepSeekV4CompressionPlan mtp_plan(const DeepSeekV4AttentionMetadata &,const runtime::Tensor &,
+                                    const runtime::Tensor &,size_t,bool);
+}
+namespace infinilm::engine {
 namespace {
 
 const runtime::Device kCpu{runtime::Device::Type::kCpu};
@@ -311,7 +315,7 @@ std::shared_ptr<const DeepSeekV4HostBatch> DeepSeekV4HostBatch::prepare_short(
         auto metadata = build_deepseek_v4_attention_metadata(
             owned_tables, owned_slots, owned_positions, owned_offsets, std::nullopt, block_size, classic_mtp_target);
         auto c4 = build_deepseek_v4_compression_plan(metadata, owned_positions, owned_offsets, 4);
-        auto c128 = build_deepseek_v4_compression_plan(metadata, owned_positions, owned_offsets, 128);
+        auto c128 = mtp_plan(metadata, owned_positions, owned_offsets, 128, classic_mtp_target);
         plans.emplace(Plans{std::move(metadata), std::move(c4), std::move(c128)});
     }
     return std::shared_ptr<const DeepSeekV4HostBatch>(new DeepSeekV4HostBatch(
@@ -625,6 +629,14 @@ DeepSeekV4AttentionMetadata build_deepseek_v4_attention_metadata(
 DeepSeekV4CompressionPlan build_deepseek_v4_compression_plan(
     const DeepSeekV4AttentionMetadata &metadata, const runtime::Tensor &position_ids,
     const runtime::Tensor &input_offsets, size_t ratio) {
+    return mtp_plan(metadata,position_ids,input_offsets,ratio,false);
+}
+DeepSeekV4CompressionPlan mtp_plan(const DeepSeekV4AttentionMetadata &metadata,
+    const runtime::Tensor &position_ids, const runtime::Tensor &input_offsets, size_t ratio, bool classic) {
+    auto state_row=[&](int64_t group,int64_t lane)->int64_t {
+        if (ratio != 128 || !classic) return group * static_cast<int64_t>(ratio) + lane;
+        return (group / 2) * 136 + ((group % 2 && lane < 8) ? 128 + lane : lane);
+    };
     if (ratio != 4 && ratio != 128) {
         throw std::invalid_argument("DeepSeek V4 compression ratio must be 4 or 128");
     }
@@ -686,8 +698,7 @@ DeepSeekV4CompressionPlan build_deepseek_v4_compression_plan(
             last_pos = pos;
             if (write_groups[row] >= 0) {
                 projected.emplace(pos, row);
-                const auto slot = checked_i32(static_cast<int64_t>(write_groups[row]) * group_width
-                                                  + pos % group_width,
+                const auto slot = checked_i32(state_row(write_groups[row], pos % group_width),
                                               "compress_state_slot");
                 const auto it = writers.find(slot);
                 if (it != writers.end()) {
@@ -715,7 +726,7 @@ DeepSeekV4CompressionPlan build_deepseek_v4_compression_plan(
                 }
                 const auto group = ratio == 4 && lane < 4 ? prev_groups[row] : write_groups[row];
                 if (group >= 0) {
-                    const int64_t state_slot = static_cast<int64_t>(group) * group_width + token_pos % group_width;
+                    const int64_t state_slot = state_row(group,token_pos % group_width);
                     source = checked_i32(-2 - state_slot, "compress_state_source");
                 }
             }

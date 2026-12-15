@@ -1,3 +1,6 @@
+#include "base/fused_add_rms_norm.h"
+#include "base/topk_softmax.h"
+#include "base/moe_fused_dense.h"
 #include "base/flash_attn_varlen_func.h"
 #include "base/flash_attn_with_kvcache.h"
 #include "base/matmul.h"
@@ -45,6 +48,7 @@ PYBIND11_MODULE(_qwen235b_native, module) {
         D type;
         if (dtype == "torch.bfloat16") type = D::kBFloat16;
         else if (dtype == "torch.float16") type = D::kFloat16;
+        else if (dtype == "torch.float32") type = D::kFloat32;
         else if (dtype == "torch.int32") type = D::kInt32;
         else throw std::invalid_argument("Unsupported benchmark tensor type");
         return Tensor::strided_from_blob(reinterpret_cast<void *>(ptr), std::move(shape),
@@ -58,6 +62,17 @@ PYBIND11_MODULE(_qwen235b_native, module) {
         .def("cancel_graph", [](Session &s) { s.runtime->cancelGraphRecording(); })
         .def_property_readonly("stream", [](Session &s) {
             return reinterpret_cast<std::uintptr_t>(s.runtime->stream());
+        })
+        .def("residual_rms", [](Session &s, Tensor x, Tensor r, Tensor w) {
+            s.submit<infini::ops::FusedAddRmsNorm>(x,r,std::optional<Tensor>{w},1.e-6f);
+        })
+        .def("route", [](Session &s, Tensor x, Tensor w, Tensor ids, Tensor sources, bool normalize) {
+            const std::optional<Tensor> none;
+            s.submit<infini::ops::TopkSoftmax>(x,none,none,normalize,w,ids,sources);
+        })
+        .def("moe", [](Session &s, Tensor y, Tensor x, Tensor w1, Tensor w2, Tensor p, Tensor ids, Tensor sorted, Tensor experts, Tensor total) {
+            const std::optional<Tensor> none;
+            s.submit<infini::ops::MoeFusedDense>(y,x,w1,w2,p,ids,sorted,experts,total,std::size_t{16},none,none);
         })
         .def("matmul", [](Session &s, Tensor a, Tensor b, Tensor out) {
             s.submit<infini::ops::Matmul>(a, b, out);
@@ -74,7 +89,7 @@ PYBIND11_MODULE(_qwen235b_native, module) {
                            Tensor table, std::int64_t max_q, std::int64_t max_k, Tensor out, double scale) {
             const std::optional<Tensor> none;
             s.submit<infini::ops::FlashAttnVarlenFunc>(
-                q, k, v, offsets, offsets, none, std::optional<Tensor>{table}, max_q, max_k,
+                q, k, v, offsets, offsets, none, k->ndim()==3 ? none : std::optional<Tensor>{table}, max_q, max_k,
                 0.0, std::optional<double>{scale}, true, std::vector<std::int64_t>{-1, -1},
                 0.0, false, false, out, none, none);
         });
