@@ -4,6 +4,9 @@
 extern "C" int longinit(int) __attribute__((weak));
 extern "C" int longatt(int,const void*,const void*,const void*,void*,const void*,const void*,int,int,float,void*,int) __attribute__((weak));
 extern "C" int fma16(const void*,const void*,const void*,void*,const void*,const void*,int,int,float,void*) __attribute__((weak));
+extern "C" int fmkv_init(int) __attribute__((weak));
+extern "C" int fmkv_write(void*,void*,const void*,int,int,int,void*) __attribute__((weak));
+extern "C" int fmkv_run(int,const void*,const void*,const void*,void*,const void*,const void*,int,int,float,void*,int) __attribute__((weak));
 using FG=infinilm::execution::graph::GraphTensor;
 using FC=infinilm::execution::graph::RecordedCall;
 #include "paged_attn.hpp"
@@ -62,6 +65,56 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
     // 2. Compute attention
     const size_t value_head_dim = value->size(value->ndim() - 1);
     infinilm::runtime::Tensor attn_output = infinilm::runtime::Tensor::empty(runtime, {seq_len, num_heads_, value_head_dim}, query->dtype());
+    // This physical layout is selected before model construction, for a separate
+    // FM9G W8A8 process. Never give compressed pages to the ordinary BF16 reader.
+    const bool kv8 = infinilm::hygon::enabled("INFINILM_FM9G_INT8_KV");
+    // The compiler performs a disposable eager warmup before recording.
+    if (kv8 && (is_prefill || runtime.isGraphRecording() || !infinilm::hygon::fm_capture)) {
+        using DT=infinilm::runtime::DataType;
+        auto slots=slot_mapping.value();
+        const int dev=runtime.device().index();
+        auto lens=total_sequence_lengths.value(),table=block_tables.value();
+        const auto window=layer.window_size();
+        if (!fmkv_init || !fmkv_write || !fmkv_run || unsigned(dev)>=8 ||
+            runtime.device().type()!=infinilm::runtime::Device::Type::kHygon ||
+            !infinilm::hygon::enabled("INFINILM_FM9G_W8A8_PANEL") ||
+            num_heads_!=8 || num_kv_heads_!=8 || head_dim_!=128 || value_head_dim!=128 ||
+            window.size()!=2 || window[0]>=0 || !slots->is_contiguous() ||
+            (slots->dtype()!=DT::kInt32 && slots->dtype()!=DT::kInt64) || slots->numel()!=seq_len ||
+            query->dtype()!=DT::kBFloat16 || query->stride(1)!=128 || query->stride(2)!=1 ||
+            k_total->shape()!=infinilm::runtime::Shape{512,256,8,128} ||
+            k_total->shape()!=v_total->shape() || !k_total->is_contiguous() || !v_total->is_contiguous() ||
+            k_total->dtype()!=DT::kBFloat16 || v_total->dtype()!=DT::kBFloat16)
+            throw std::runtime_error("Unsupported FM9G INT8 KV profile");
+        const bool wide=slots->dtype()==DT::kInt64;
+        if (is_prefill) {
+            if (runtime.isGraphRecording() || !infinilm::hygon::enabled("INFINI_Q9_FRESH_PREFILL") ||
+                !input_offsets || !cu_seqlens || input_offsets.value()->data()!=cu_seqlens.value()->data() ||
+                key->dtype()!=DT::kBFloat16 || value->dtype()!=DT::kBFloat16 ||
+                key->size(0)!=seq_len || value->size(0)!=seq_len)
+                throw std::runtime_error("FM9G INT8 KV needs fresh unchunked prompts");
+            if (fmkv_write(const_cast<std::byte*>(k_total->data()),const_cast<std::byte*>(v_total->data()),
+                           slots->data(),seq_len,131072,wide,reinterpret_cast<void*>(runtime.stream())))
+                throw std::runtime_error("FM9G INT8 KV prefill failed");
+        } else {
+            if (!runtime.isGraphRecording() || !infinilm::hygon::fm_capture ||
+                !seq_len || seq_len>16 || !table->is_contiguous() || table->dtype()!=DT::kInt32 ||
+                !lens->is_contiguous() || lens->dtype()!=DT::kInt32 || fmkv_init(dev)!=0)
+                throw std::runtime_error("FM9G INT8 KV needs the TP8 decode graph");
+            runtime.addGraphOperator(std::make_shared<FC>(
+                [dev,wide,rt=runtime.shared_from_this(),q=FG(runtime,query),k=FG(runtime,k_total),
+                 v=FG(runtime,v_total),y=FG(runtime,attn_output),l=FG(runtime,lens),t=FG(runtime,table),
+                 ids=FG(runtime,slots),sc=scale_,rows=int(seq_len)](){
+                    void* st=reinterpret_cast<void*>(rt->stream());
+                    if (fmkv_write(const_cast<std::byte*>(k->data()),const_cast<std::byte*>(v->data()),
+                                   ids->data(),rows,131072,wide,st) ||
+                        fmkv_run(dev,q->data(),k->data(),v->data(),const_cast<std::byte*>(y->data()),
+                                 l->data(),t->data(),q->stride(0),t->stride(0),sc,st,rows))
+                        throw std::runtime_error("FM9G INT8 KV decode failed");
+                },true));
+            return attn_output->view({1,seq_len,num_heads_*value_head_dim});
+        }
+    }
     if (is_prefill) {
         ASSERT(input_offsets.has_value());
         ASSERT(cu_seqlens.has_value());

@@ -3,6 +3,8 @@
 #include "layers/attention/hygon/profile.hpp"
 extern "C" int fminit(int) __attribute__((weak));
 extern "C" int fmrun(int,const void*,const void*,void*,int,int,int,void*) __attribute__((weak));
+extern "C" int fm4_solution(int,int,int,int) __attribute__((weak));
+extern "C" int fm4_run(int,const void*,const void*,void*,int,int,int,int,void*) __attribute__((weak));
 using FG=infinilm::execution::graph::GraphTensor;
 using FC=infinilm::execution::graph::RecordedCall;
 #include "none_quantization.hpp"
@@ -39,7 +41,27 @@ inline infinilm::runtime::Tensor dense_fm(
     const auto device = runtime.device().type();
     int k=packed_weight->size(0), n=packed_weight->size(1);
     int id=(k==8192 && n==7392)?3223:(k==3696 && n==8192)?3223:(k==1024 && n==8192)?1458:(k==8192 && n==3072)?3242:0;
-    if (id && fminit && fmrun && infinilm::hygon::fm_capture && infinilm::hygon::enabled("FM_GEMM")
+    // Only specialize pre-transposed local TP8 projections during FM9G decode.
+    const bool half = dtype == infinilm::runtime::DataType::kFloat16;
+    int plan = 0;
+    if (infinilm::hygon::fm4_decode && rows == 4 && id && fm4_solution && fm4_run &&
+        runtime.isGraphRecording() && packed && alpha == 1.f &&
+        (half || dtype == infinilm::runtime::DataType::kBFloat16) &&
+        input_view->is_contiguous() && output_view->is_contiguous() &&
+        input->dtype() == dtype && packed_weight->dtype() == dtype &&
+        packed_weight->stride(0) == n && packed_weight->stride(1) == 1) {
+        plan = fm4_solution(runtime.device().index(), n, k, half);
+    }
+    if (plan > 0) {
+        const int dev = runtime.device().index();
+        runtime.addGraphOperator(std::make_shared<FC>(
+            [rt=runtime.shared_from_this(), dev,n,k,plan,half,x=FG(runtime,input_view),
+             w=FG(runtime,packed_weight),y=FG(runtime,output_view)]() {
+                if (fm4_run(dev,x->data(),w->data(),const_cast<std::byte*>(y->data()),
+                            n,k,plan,half,reinterpret_cast<void*>(rt->stream())))
+                    throw std::runtime_error("FM9G decode projection failed");
+            },true));
+    } else if (id && fminit && fmrun && infinilm::hygon::fm_capture && infinilm::hygon::enabled("FM_GEMM")
         && input_view->is_contiguous() && output_view->is_contiguous() && input->dtype() == dtype
         && packed_weight->dtype() == dtype && runtime.isGraphRecording() && packed && alpha==1.f && rows==16 && dtype==infinilm::runtime::DataType::kBFloat16 && packed_weight->stride(0)==n && packed_weight->stride(1)==1 && fminit(runtime.device().index()) == 0) {
         int dev=runtime.device().index();
@@ -54,7 +76,13 @@ inline infinilm::runtime::Tensor dense_fm(
         std::optional<infinilm::runtime::Tensor>{}, std::optional<float>{alpha},
         std::optional<float>{0.0F}, std::optional<int>{}, std::optional<int>{}, output_view);
     INFINILM_TRACE_OP(Gemm, output_view);
-    if (bias) {
+    if (bias && plan > 0 && n == 3072 && k == 8192 && infinilm::hygon::fm4_bias
+        && bias.value()->is_contiguous() && bias.value()->numel() == 3072
+        && bias.value()->dtype() == dtype) {
+        auto& slot = *infinilm::hygon::fm4_bias;
+        *slot.bias = *bias;
+        *slot.projection = output_view;
+    } else if (bias) {
         infinilm::execution::submit<infini::ops::Add>(
             runtime, infini::ops::Add::DefaultConfig(device), output_view, *bias, output_view);
         INFINILM_TRACE_OP(Add, output_view);
@@ -175,9 +203,10 @@ std::shared_ptr<BaseQuantization> NoneQuantization::process_weights_after_loadin
             pending->copy_from(runtime, permuted);
             // Only for exclusively owned, single-load device weights. Keep
             // independent packed storage for reloadable and shared weights.
-            if (infinilm::hygon::enabled("INFINILM_FM_SINGLE_LOAD")
+            if ((infinilm::hygon::fm_single_load || infinilm::hygon::enabled("INFINILM_FM_SINGLE_LOAD"))
                 && runtime.device().type() == infinilm::runtime::Device::Type::kHygon
-                && source->dtype() == infinilm::runtime::DataType::kBFloat16
+                && (source->dtype() == infinilm::runtime::DataType::kBFloat16
+                    || source->dtype() == infinilm::runtime::DataType::kFloat16)
                 && source->ndim() == 2 && source->is_contiguous()
                 && ((source->size(1) == 8192 && (source->size(0) == 7392 || source->size(0) == 3072))
                     || (source->size(0) == 8192 && (source->size(1) == 3696 || source->size(1) == 1024)))) {

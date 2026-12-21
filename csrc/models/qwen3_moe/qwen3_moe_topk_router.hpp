@@ -16,7 +16,7 @@ public:
     Qwen3MoeTopKRouter(infinilm::runtime::Runtime &, std::shared_ptr<config::ModelConfig>,
                        const engine::distributed::RankInfo &, const layers::moe::EPConfig &);
 
-    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
+    std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states, bool int64_indices = false) const;
     void validate_runtime(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const;
 
 protected:

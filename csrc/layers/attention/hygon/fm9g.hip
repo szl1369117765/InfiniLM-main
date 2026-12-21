@@ -1,4 +1,5 @@
 #include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
 #include <rocblas/rocblas.h>
 #include <cstdint>
 #include <cstdio>
@@ -214,25 +215,48 @@ extern "C" int longatt(int dev,const void*q,const void*k,const void*v,void*y,con
  return hipGetLastError();
 }
 
-template<class C, class P,class J> __global__ void qr_update(U* q,const U* k,const U* v,
- const C* co,const C* si,const P* ids,const J* slots,U* cache,long vs,int rs,int cs){
+template<bool Half> __device__ __forceinline__ float fm_load(U bits) {
+    if constexpr (Half) return __half2float(__ushort_as_half(bits));
+    return cvt(bits);
+}
+template<bool Half> __device__ __forceinline__ U fm_store(float x) {
+    if constexpr (Half) return __half_as_ushort(__float2half_rn(x));
+    return tobf(x);
+}
+template<class C, class P,class J, bool Half=false, bool Bias=false> __global__ void qr_update(U* q,const U* k,const U* v,
+ const C* co,const C* si,const P* ids,const J* slots,U* cache,long vs,int rs,int cs,const U* bias=nullptr){
  int r=blockIdx.y,h=blockIdx.x,t=threadIdx.x;
  int z=h*128+(t&63),i=r*rs+z,d=t>>6;
  if (d != 0 && (slots[r] < 0 || slots[r] >= vs / 1024)) return;
  int dst=slots[r]*1024+z;
  const U* source=d==0?q:d==1?k:v;
- float a=cvt(source[i]);
- float b=cvt(source[i+64]);
+ float a=fm_load<Half>(source[i]);
+ float b=fm_load<Half>(source[i+64]);
+ if constexpr (Bias) {
+    const int offset=d*1024+z;
+    // Match the original lower-precision Add before rotating Q and K.
+    a=fm_load<Half>(fm_store<Half>(a+fm_load<Half>(bias[offset])));
+    b=fm_load<Half>(fm_store<Half>(b+fm_load<Half>(bias[offset+64])));
+ }
  float u=a,w=b;
  if(d<2){
     const int j=ids[r]*cs+(t&63);
     float c,s;
-    if constexpr(sizeof(C)==2){c=cvt(co[j]);s=cvt(si[j]);}
+    if constexpr(sizeof(C)==2){c=fm_load<Half>(co[j]);s=fm_load<Half>(si[j]);}
     else {c=co[j];s=si[j];}
-    u=a*c-b*s;w=b*c+a*s;
+    if constexpr (Half) {
+        // Keep the FP32 multiplication and fused rounding of RotateHeads128.
+        float ys,yc;
+        asm("v_mul_f32 %0, %1, %2" : "=v"(ys) : "v"(b),"v"(s));
+        asm("v_mul_f32 %0, %1, %2" : "=v"(yc) : "v"(b),"v"(c));
+        asm("v_fma_f32 %0, %1, %2, %3" : "=v"(u) : "v"(a),"v"(c),"v"(-ys));
+        asm("v_fma_f32 %0, %1, %2, %3" : "=v"(w) : "v"(a),"v"(s),"v"(yc));
+    } else {
+        u=a*c-b*s;w=b*c+a*s;
+    }
  }
  U* target=d==0?q+i:cache+dst+(d==2?vs:0);
- target[0]=tobf(u);target[64]=tobf(w);
+ target[0]=fm_store<Half>(u);target[64]=fm_store<Half>(w);
 }
 extern "C" int fm_rotary_cache(void*q,const void*k,const void*v,const void*co,const void*si,const void*pos,const void*slot,
  void*kv,long vs,int rs,int cs,int flags,void* stream){
@@ -248,5 +272,81 @@ extern "C" int fm_rotary_cache(void*q,const void*k,const void*v,const void*co,co
  case 7:QR(float,long,long);break;
  default:return 1;
  }
+ #undef QR
  return hipGetLastError();
+}
+
+extern "C" int fm4_rotary_cache(void*q,const void*k,const void*v,const void*co,const void*si,const void*pos,const void*slot,
+ void*kv,long vs,int rs,int cs,int flags,void* stream){
+ #define QR(T,P,J,H) qr_update<T,P,J,H><<<dim3(8,4),192,0,(hipStream_t)stream>>>((U*)q,(const U*)k,(const U*)v,(const T*)co,(const T*)si,(const P*)pos,(const J*)slot,(U*)kv,vs,rs,cs)
+ switch(flags){
+ case 0:QR(U,int,int,0);break;
+ case 1:QR(float,int,int,0);break;
+ case 2:QR(U,long,int,0);break;
+ case 3:QR(float,long,int,0);break;
+ case 4:QR(U,int,long,0);break;
+ case 5:QR(float,int,long,0);break;
+ case 6:QR(U,long,long,0);break;
+ case 7:QR(float,long,long,0);break;
+ case 8:QR(U,int,int,1);break;
+ case 9:QR(float,int,int,1);break;
+ case 10:QR(U,long,int,1);break;
+ case 11:QR(float,long,int,1);break;
+ case 12:QR(U,int,long,1);break;
+ case 13:QR(float,int,long,1);break;
+ case 14:QR(U,long,long,1);break;
+ case 15:QR(float,long,long,1);break;
+ default:return 1;
+ }
+ #undef QR
+ return hipGetLastError();
+}
+
+extern "C" int fm4_bias_rotary(void*q,const void*k,const void*v,const void*co,const void*si,const void*pos,const void*slot,
+ void*kv,long vs,int rs,int cs,int flags,void* stream,const void* bias){
+ #define QR(T,P,J,H) qr_update<T,P,J,H,true><<<dim3(8,4),192,0,(hipStream_t)stream>>>((U*)q,(const U*)k,(const U*)v,(const T*)co,(const T*)si,(const P*)pos,(const J*)slot,(U*)kv,vs,rs,cs,(const U*)bias)
+ switch(flags){
+ case 0:QR(U,int,int,0);break;
+ case 1:QR(float,int,int,0);break;
+ case 2:QR(U,long,int,0);break;
+ case 3:QR(float,long,int,0);break;
+ case 4:QR(U,int,long,0);break;
+ case 5:QR(float,int,long,0);break;
+ case 6:QR(U,long,long,0);break;
+ case 7:QR(float,long,long,0);break;
+ case 8:QR(U,int,int,1);break;
+ case 9:QR(float,int,int,1);break;
+ case 10:QR(U,long,int,1);break;
+ case 11:QR(float,long,int,1);break;
+ case 12:QR(U,int,long,1);break;
+ case 13:QR(float,int,long,1);break;
+ case 14:QR(U,long,long,1);break;
+ case 15:QR(float,long,long,1);break;
+ default:return 1;
+ }
+ #undef QR
+ return hipGetLastError();
+}
+
+// The tuning helper checks each selected NN algorithm against the local rocBLAS
+// installation. No plan supplied, or an unsupported layout, uses normal GEMM.
+extern "C" int fm4_solution(int dev,int n,int k,int half) {
+    const char *config = std::getenv(half ? "INFINILM_FM4_FP16" : "INFINILM_FM4_BF16");
+    int ids[4] = {};
+    if (!config || std::sscanf(config,"%d,%d,%d,%d",ids,ids+1,ids+2,ids+3)!=4) return 0;
+    int index = n==3072 && k==8192 ? 0 : n==8192 && k==1024 ? 1 :
+                n==7392 && k==8192 ? 2 : n==8192 && k==3696 ? 3 : -1;
+    if (index<0 || ids[index]<=0 || fminit(dev)) return 0;
+    return ids[index];
+}
+
+extern "C" int fm4_run(int dev,const void *x,const void *w,void *y,
+                        int n,int k,int sol,int half,void *stream) {
+    auto h=handles[dev];
+    if (rocblas_set_stream(h,static_cast<hipStream_t>(stream))) return 3;
+    const float alpha=1, beta=0;
+    auto tp=half?rocblas_datatype_f16_r:rocblas_datatype_bf16_r;
+    return rocblas_gemm_ex(h,rocblas_operation_none,rocblas_operation_none,n,4,k,
+        &alpha,w,tp,n,x,tp,k,&beta,y,tp,n,y,tp,n,rocblas_datatype_f32_r,
+        rocblas_gemm_algo_solution_index,sol,0);
 }

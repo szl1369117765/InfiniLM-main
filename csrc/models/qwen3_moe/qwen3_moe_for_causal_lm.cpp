@@ -14,8 +14,14 @@ std::shared_ptr<infinilm::config::ModelConfig> create_qwen3_moe_model_config(std
     if ("qwen3_moe" != model_type) {
         throw std::runtime_error("create_qwen3_moe_model_config: model_type is not qwen3_moe");
     }
-    if (model_config->get_quant_scheme() != infinilm::quantization::QuantScheme::NONE) {
-        throw std::invalid_argument("Qwen3MoE requires NONE quantization");
+    using quantization::QuantScheme;
+    const auto scheme = model_config->get_quant_scheme();
+    if (scheme != QuantScheme::NONE && scheme != QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+        throw std::invalid_argument("Qwen3MoE supports unquantized or compressed-tensors W8A8 only");
+    }
+    if (scheme == QuantScheme::COMPRESSED_TENSOR_W8A8I8
+        && model_config->get_or<std::string>("hidden_act", "silu") != "silu") {
+        throw std::invalid_argument("Qwen3MoE W8A8 requires SiLU experts");
     }
     const auto &json = model_config->get_config_json();
     if ((json.contains("decoder_sparse_step") && model_config->get<int64_t>("decoder_sparse_step") != 1)

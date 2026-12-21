@@ -5,10 +5,14 @@
 #include "../models_registry.hpp"
 #include <base/topk_softmax.h>
 #include <exception>
+#include <cstdlib>
+#include <cstring>
 
 #include "../../layers/moe/ep/ep_config.hpp"
 #include "runtime/runtime.hpp"
 #include <exception>
+#include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace infinilm::models::qwen3_moe {
@@ -55,7 +59,7 @@ void Qwen3MoeTopKRouter::validate_runtime(infinilm::runtime::Runtime &runtime, c
         throw std::logic_error("Legacy MoE graph routing requires the Hygon native backend");
     }
 }
-std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRouter::forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
+std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRouter::forward(infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states, bool int64_indices) const {
     validate_runtime(runtime, hidden_states);
     ASSERT(hidden_states->ndim() == 2);
     const size_t ntoken = hidden_states->shape()[0];
@@ -63,8 +67,28 @@ std::tuple<infinilm::runtime::Tensor, infinilm::runtime::Tensor> Qwen3MoeTopKRou
     try {
         logits = infinilm::runtime::Tensor::empty(runtime, {ntoken, weight_->size(0)}, hidden_states->dtype());
         infinilm::layers::linear::dense_projection(runtime, hidden_states, weight_.tensor(), std::nullopt, 1.0f, std::nullopt, false, logits);
+#if __has_include("base/qwen3_route_config.h")
+        // Only W8A8 four-row graphs ask for direct 64-bit routes. Keep the
+        // router projection, then run Top-8 in the expert input kernel.
+        if (int64_indices && ntoken==4 && norm_topk_prob_ && num_experts_per_tok_==8 &&
+            weight_->size(0)==128 && hidden_states->size(1)==4096 &&
+            hidden_states->dtype()==infinilm::runtime::DataType::kBFloat16) {
+            const auto active=[](const char* var, bool fallback) {
+                const char* setting=std::getenv(var);
+                return setting ? std::strcmp(setting,"1")==0 : fallback;
+            };
+            if (active("INFINIOPS_QWEN3_W8A8_PANEL",false) && active("INFINIOPS_QWEN3_W8A8_BLOCKS",false) &&
+                active("INFINIOPS_QWEN3_W8A8_GROUPED",true) && active("INFINIOPS_QWEN3_W8A8_ROUTE",true)) {
+                indices=infinilm::runtime::Tensor::empty(runtime,{ntoken,num_experts_per_tok_},
+                                                         infinilm::runtime::DataType::kInt64);
+                return std::make_tuple(logits,indices);
+            }
+        }
+#endif
         scores = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kFloat32);
-        indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, infinilm::runtime::DataType::kInt32);
+        const auto index_type = int64_indices ? infinilm::runtime::DataType::kInt64
+                                              : infinilm::runtime::DataType::kInt32;
+        indices = infinilm::runtime::Tensor::empty(runtime, {ntoken, num_experts_per_tok_}, index_type);
         scratch = infinilm::runtime::Tensor::empty(runtime, scores->shape(), infinilm::runtime::DataType::kInt32);
         infini::ops::TopkSoftmaxConfig topk_config{0.0f, 0.0f};
         topk_config.set_implementation_index(

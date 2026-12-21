@@ -160,10 +160,11 @@ void PagedCompiler::compile() {
         const bool has_mamba_state = has_mamba_cache(forward_context);
 
         const auto &model_config = model_->get_model_config();
-        const bool fm = model_config && runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
+        const bool fm_model = model_config && runtime_.device().type() == infinilm::runtime::Device::Type::kHygon
             && model_config->get_or<std::string>("model_type", "") == "fm9g7b"
-            && model_config->get_or<size_t>("hidden_size", 0) == 8192
-            && model_config->get_dtype() == infinilm::runtime::DataType::kBFloat16;
+            && model_config->get_or<size_t>("hidden_size", 0) == 8192;
+        const bool fm = fm_model && model_config->get_dtype() == infinilm::runtime::DataType::kBFloat16;
+        const bool fm_half = fm_model && model_config->get_dtype() == infinilm::runtime::DataType::kFloat16;
         infinilm::hygon::ScopedValue<bool> capture(infinilm::hygon::fm_capture, fm);
         if (decode_batch_sizes_.empty()) {
             return;
@@ -269,6 +270,10 @@ void PagedCompiler::compile() {
                                   size_t block_per_req,
                                   const infinilm::runtime::Tensor &block_tables_holder,
                                   size_t logical_bound) {
+            infinilm::hygon::ScopedValue<bool> fm4(infinilm::hygon::fm4_decode,
+                (fm || fm_half) && b == 4 && max_batch_size == 16 && nblocks == 512
+                && paged_config->block_size() == 256 && block_per_req <= 32
+                && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES"));
             auto input = make_decode_input(b, block_per_req,
                                            block_tables_holder, logical_bound);
 
@@ -307,6 +312,24 @@ void PagedCompiler::compile() {
                     continue;
                 candidate_decode.emplace(std::make_pair(size_t(16), width * 256),
                                          capture_decode(16, width, candidate_holder, 0));
+            }
+        }
+        // The general graph uses the full pool width, often 512 pages.
+        // Match the actual request length so FP16 and four-way FM9G decode
+        // can use the native 8-head paged MHA operator. Preserve the dedicated
+        // BF16 16-way graphs above and the full-width fallback for longer KV.
+        if ((fm || fm_half) && nblocks >= 32 && max_batch_size == 16
+            && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES")
+            && paged_config->block_size() == 256) {
+            for (size_t b : {4, 16}) {
+                if ((b == 16 && fm) || !candidate_decode.count(std::make_pair(b, size_t{0}))) {
+                    continue;
+                }
+                for (size_t width : {1, 8, 32}) {
+                    if (width >= nblocks || (width == 1 && b == 4)) continue;
+                    candidate_decode.emplace(std::make_pair(b, width * 256),
+                                             capture_decode(b, width, candidate_holder, 0));
+                }
             }
         }
         const auto finite_profile = make_finite_paged_decode_profile(
@@ -415,13 +438,18 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
             return {nullptr, nullptr};
         }
         selected_result = &general_result->second;
-        if (batch_size == 16 && logical_bound == 0 && (infinilm::hygon::enabled("FM_SHORT_256") || infinilm::hygon::split_mode() >= 0) && model_->get_model_config() && model_->get_model_config()->get_or<std::string>("model_type", "") == "fm9g7b" && paged_config->block_size()==256 &&
-           is_cpu_contiguous_tensor(input.total_sequence_lengths,infinilm::runtime::DataType::kInt32,{batch_size}) &&
-           runtime_block_tables->is_contiguous() && runtime_block_tables->device().type()==infinilm::runtime::Device::Type::kCpu){
+        if ((batch_size == 4 || batch_size == 16) && logical_bound == 0
+            && model_->get_model_config()
+            && model_->get_model_config()->get_or<std::string>("model_type", "") == "fm9g7b"
+            && paged_config->block_size() == 256
+            && is_cpu_contiguous_tensor(input.total_sequence_lengths,
+                                        infinilm::runtime::DataType::kInt32, {batch_size})
+            && runtime_block_tables->is_contiguous()
+            && runtime_block_tables->device().type() == infinilm::runtime::Device::Type::kCpu) {
             auto lens = reinterpret_cast<const int32_t*>(input.total_sequence_lengths.value()->data());
-            int hi=*std::max_element(lens,lens+16);
-            if (*std::min_element(lens, lens + 16) >= 1 && hi <= 8192) {
-                required_pages = (size_t(hi) + 255) / 256;
+            const auto range = std::minmax_element(lens, lens + batch_size);
+            if (*range.first >= 1 && *range.second <= 8192) {
+                required_pages = (size_t(*range.second) + 255) / 256;
                 if (required_pages <= block_per_req) {
                     for (size_t width : {1, 8, 20, 24, 28, 32}) {
                         if (width < required_pages) continue;
@@ -432,9 +460,8 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
                         break;
                     }
                 }
+            }
         }
-        }
-
 
         if (logical_bound == 0 && batch_size == 1
             && compiled_short_decode_b1_.has_value()) {
@@ -517,7 +544,7 @@ PagedCompiler::Compiled PagedCompiler::get_compiled(const InfinilmModel::Input &
         graph_input.cu_seqlens.value()->copy_from(runtime_, input.cu_seqlens.value());
 
         auto &graph_block_tables = graph_input.block_tables.value();
-        if(use_short_decode_graph && batch_size==16){
+        if (use_short_decode_graph && batch_size > 1) {
             runtime_.setDeviceMemoryAsync(graph_block_tables->data(),0xFF,graph_block_tables->nbytes(),runtime_.stream());
             for(size_t row=0;row<batch_size;++row)
                 runtime_.memcpyH2D(graph_block_tables->data()+row*compiled_block_per_req*sizeof(int32_t),

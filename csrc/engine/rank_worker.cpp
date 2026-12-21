@@ -1,3 +1,4 @@
+#include "layers/attention/hygon/profile.hpp"
 #include <cstdlib>
 #include <string_view>
 #include "rank_worker.hpp"
@@ -783,6 +784,18 @@ void RankWorker::thread_loop() {
                     if (nsa_pool_epoch_) {
                         nsa_drain_required_ = true;
                     }
+                    // Finalization is single-use. Only reuse the private TP8 projection
+                    // buffers for the dense FM9G profile. Never change process-wide flags.
+                    const bool fm_pack = infinilm_config_->pre_transpose
+                        && rank_info_.device.type() == infinilm::runtime::Device::Type::kHygon
+                        && rank_info_.tp_size == 8 && rank_info_.pp_size == 1
+                        && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES")
+                        && !std::getenv("INFINILM_FM_SINGLE_LOAD")
+                        && model_config_->get_or<std::string>("model_type", "") == "fm9g7b"
+                        && model_config_->get_or<size_t>("hidden_size", 0) == 8192
+                        && model_config_->get_or<size_t>("num_key_value_heads", 0) == 64
+                        && model_config_->get_quant_scheme() == infinilm::quantization::QuantScheme::NONE;
+                    infinilm::hygon::ScopedValue<bool> pack(infinilm::hygon::fm_single_load, fm_pack);
                     model_->process_weights_after_loading(*runtime_, infinilm_config_->pre_transpose);
                     runtime_->syncStream();
                     runtime_->trimMemory();

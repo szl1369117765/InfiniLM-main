@@ -18,7 +18,9 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
     try {
         gate_ = this->bind_child("gate", std::make_shared<Qwen3MoeTopKRouter>(runtime, model_config, rank_info, ep_config));
         experts_ = this->bind_child("experts", std::make_shared<Qwen3MoeExperts>(runtime, model_config, rank_info, ep_config));
-        fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
+        if (!experts_->is_w8a8()) {
+            fused_moe_ = this->bind_child("fused_moe", std::make_shared<layers::moe::FusedMoE>(runtime, model_config, rank_info, ep_config, layer_idx));
+        }
         if (runtime.device().type() != infinilm::runtime::Device::Type::kCpu) {
             runtime.syncStream();
         }
@@ -35,21 +37,28 @@ Qwen3MoeSparseMoeBlock::Qwen3MoeSparseMoeBlock(infinilm::runtime::Runtime &runti
 infinilm::runtime::Tensor Qwen3MoeSparseMoeBlock::forward(
     infinilm::runtime::Runtime &runtime, const infinilm::runtime::Tensor &hidden_states) const {
     gate_->validate_runtime(runtime, hidden_states); // Before any view/allocation/submit.
-    const auto weights = experts_->moe_weights(runtime);
     ASSERT(hidden_states->ndim() == 3);
     const auto shape = hidden_states->shape();
     infinilm::runtime::Tensor flattened, routing_weights, selected_experts, borrowed, independent, result;
     infinilm::layers::moe::TopKOutput topk;
     try {
         flattened = hidden_states->view({shape[0] * shape[1], shape[2]});
-        std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened);
-        topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
-        borrowed = fused_moe_->forward(runtime, flattened, topk, weights);
-        if (runtime.isGraphRecording() || flattened->size(0)>16) {
-            independent = borrowed;
+        // The W8A8 kernel consumes 64-bit route IDs. The Hygon softmax can
+        // write them directly without a cast or an intermediate allocation.
+        const bool direct_ids = experts_->is_w8a8() && flattened->size(0) == 4 &&
+            runtime.device().type() == infinilm::runtime::Device::Type::kHygon;
+        std::tie(routing_weights, selected_experts) = gate_->forward(runtime, flattened, direct_ids);
+        if (experts_->is_w8a8()) {
+            independent = experts_->forward_w8a8(runtime, flattened, routing_weights, selected_experts);
         } else {
-            independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
-            independent->copy_from(runtime, borrowed);
+            topk = {routing_weights, selected_experts, infinilm::runtime::Tensor()};
+            borrowed = fused_moe_->forward(runtime, flattened, topk, experts_->moe_weights(runtime));
+            if (runtime.isGraphRecording() || flattened->size(0) > 16) {
+                independent = borrowed;
+            } else {
+                independent = infinilm::runtime::Tensor::empty(runtime, borrowed->shape(), borrowed->dtype());
+                independent->copy_from(runtime, borrowed);
+            }
         }
         result = independent->view({shape[0], shape[1], shape[2]});
         if (!runtime.isGraphRecording()) {

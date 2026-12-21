@@ -234,9 +234,18 @@ extern "C" int q9tp_active(){return int(active);}
 extern "C" int q9tp_ar(int rank,const void* input,void* output,int rows,int bf,void* stream){
     if(!active||unsigned(rank)>=P||(rows!=4&&rows!=8&&rows!=16&&rows!=32)||!input||!output||
        ((uintptr_t(input)|uintptr_t(output))&15u))return -1;
-    if(bf && (rows==8 || rows==16 || rows==32)) {
-        const int slice=rows*256;
-        mailbox09<true><<<slice/Threads,Threads,0,(hipStream_t)stream>>>(routes,rank,(const uint32_t*)input,(uint32_t*)output,slice);
+    // At eight rows the mailbox avoids two separate payload/flag barriers.
+    // Both precisions accumulate in rank order in FP32 and round only once.
+    if (rows == 8 || (bf && (rows == 16 || rows == 32))) {
+        const int slice = rows * 256;
+        const auto *src = static_cast<const uint32_t *>(input);
+        auto *dst = static_cast<uint32_t *>(output);
+        auto st = static_cast<hipStream_t>(stream);
+        if (bf) {
+            mailbox09<true><<<slice / Threads, Threads, 0, st>>>(routes, rank, src, dst, slice);
+        } else {
+            mailbox09<false><<<slice / Threads, Threads, 0, st>>>(routes, rank, src, dst, slice);
+        }
         return int(hipGetLastError());
     }
     if (rows<=4) {

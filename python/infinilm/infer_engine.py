@@ -423,13 +423,15 @@ class InferEngine(_infinilm.InferEngine):
                     else None
                 ),
             }
-        if isinstance(target_hidden_segments_by_rank, _infinilm._MtpHiddenPack):
-            mtp_arguments["target_hidden_segments_by_rank"] = target_hidden_segments_by_rank
-        elif target_hidden_segments_by_rank is not None:
-            mtp_arguments["target_hidden_segments_by_rank"] = tuple(
-                tuple(unwrap_tensor(tensor) for tensor in rank_segments)
-                for rank_segments in target_hidden_segments_by_rank
-            )
+        # Plain decoding must not depend on the optional MTP pack binding.
+        if target_hidden_segments_by_rank is not None:
+            if isinstance(target_hidden_segments_by_rank, _infinilm._MtpHiddenPack):
+                mtp_arguments["target_hidden_segments_by_rank"] = target_hidden_segments_by_rank
+            else:
+                mtp_arguments["target_hidden_segments_by_rank"] = tuple(
+                    tuple(unwrap_tensor(tensor) for tensor in rank_segments)
+                    for rank_segments in target_hidden_segments_by_rank
+                )
         if mtp_draft_cache_only is not False:
             if mtp_draft_cache_only is not True:
                 raise ValueError("mtp_draft_cache_only must be a bool")

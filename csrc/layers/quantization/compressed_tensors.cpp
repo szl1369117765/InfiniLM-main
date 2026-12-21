@@ -1,5 +1,14 @@
+#if __has_include("base/fm9g_panel_config.h")
+#include "base/fm9g_panel_config.h"
+#endif
+#include "layers/quantization/fm9g_panel.hpp"
+#include <cstring>
+#include <cstdlib>
 #include "layers/quantization/compressed_tensors.hpp"
 #include "base/dynamic_quant_linear_i8.h"
+#if __has_include("base/qwen3_panel_config.h")
+#include "base/qwen3_panel_config.h"
+#endif
 #include "execution/submit.hpp"
 #include "runtime/runtime.hpp"
 
@@ -114,12 +123,47 @@ infinilm::runtime::Tensor CompressedTensors::forward(
             INFINILM_TRACE_OP(I8Gemm, output);
             return output;
         }
+        // Only the opt-in Hygon Qwen3-235B TP8 attention projections use
+        // block scales. The other compressed-tensors models retain token scales.
+        size_t blocks = 1;
+        if (!has_bias && alpha == 1.0f && runtime.device().type() == infinilm::runtime::Device::Type::kHygon &&
+            input_contiguous->dtype() == infinilm::runtime::DataType::kBFloat16) {
+            const char *enabled = std::getenv("INFINIOPS_QWEN3_W8A8_BLOCKS");
+            if (enabled && std::strcmp(enabled, "1") == 0) {
+                if (in_features == 4096 && out_features == 1280) blocks = 16;
+                if (in_features == 1024 && out_features == 4096) blocks = 8;
+            }
+        }
+#if __has_include("base/qwen3_panel_config.h")
+        if (batch == 4 && blocks > 1 && !bias_opt && params.count("qwen3_panel")) {
+            const char* fuse = std::getenv("INFINIOPS_QWEN3_W8A8_FUSED");
+            if ((!fuse || std::strcmp(fuse, "0") != 0) &&
+                !(reinterpret_cast<uintptr_t>(input_contiguous->data()) & 15u)) {
+                using Linear = infini::ops::DynamicQuantLinearI8;
+                infini::ops::Qwen3PanelConfig panel;
+                panel.set_implementation_index(Linear::DefaultConfig(runtime.device().type()).implementation_index());
+                infinilm::execution::submit<Linear>(runtime, infinilm::execution::RecordingPolicy::DeviceOnly, panel,
+                    input_contiguous->view({batch, in_features}), params.at("qwen3_panel"),
+                    effective_weight_scale, output->view({batch, out_features}));
+                INFINILM_TRACE_OP(DynamicQuantLinearI8, output);
+                return output;
+            }
+        }
+#endif
         input_packed = infinilm::runtime::Tensor::empty(runtime,
                                                         {batch, in_features}, infinilm::runtime::DataType::kInt8);
         input_scale = infinilm::runtime::Tensor::empty(runtime,
-                                                       {batch, 1}, infinilm::runtime::DataType::kFloat32);
+                                                       {batch, blocks}, infinilm::runtime::DataType::kFloat32);
         auto input_view = input_contiguous->view({batch, in_features});
         auto output_view = output->view({batch, out_features});
+        const bool is_panel = params.count("fm9g_panel") != 0;
+        const bool use_panel = is_panel && (batch == 4 || batch == 8 || batch == 16) &&
+            input_view->dtype() == infinilm::runtime::DataType::kBFloat16;
+        if (use_panel) weight = params.at("fm9g_panel");
+#if __has_include("base/qwen3_panel_config.h")
+        const bool qwen_panel = batch == 4 && blocks > 1 && params.count("qwen3_panel");
+        if (qwen_panel) weight = params.at("qwen3_panel");
+#endif
         auto weight_view = weight->permute({1, 0});
         if (bias_opt) {
             bias_opt = std::make_optional(bias_opt.value()->as_strided({batch, out_features}, {0, 1}));
@@ -128,11 +172,31 @@ infinilm::runtime::Tensor CompressedTensors::forward(
             infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
                 infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type()),
-                input_view, input_packed, input_scale);
+                blocks == 1 ? input_view : input_view->view({batch * blocks, in_features / blocks}),
+                blocks == 1 ? input_packed : input_packed->view({batch * blocks, in_features / blocks}),
+                blocks == 1 ? input_scale : input_scale->view({batch * blocks, 1}));
             INFINILM_TRACE_OP(PerChannelQuantI8, input_view);
+            const auto base = infini::ops::I8Gemm::DefaultConfig(runtime.device().type());
+            const infini::ops::Config *projection = &base;
+#if __has_include("base/fm9g_panel_config.h")
+            infini::ops::FM9GPanelConfig panel;
+            if (use_panel) {
+                panel.set_implementation_index(base.implementation_index());
+                projection = &panel;
+            }
+#else
+            if (use_panel) throw std::runtime_error("FM9G requires matching InfiniOps headers");
+#endif
+#if __has_include("base/qwen3_panel_config.h")
+            infini::ops::Qwen3PanelConfig qwen;
+            if (qwen_panel) {
+                qwen.set_implementation_index(base.implementation_index());
+                projection = &qwen;
+            }
+#endif
             infinilm::execution::submit<infini::ops::I8Gemm>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::I8Gemm::DefaultConfig(runtime.device().type()),
+                *projection,
                 output_view, input_packed, input_scale, weight_view, effective_weight_scale, bias_opt);
             INFINILM_TRACE_OP(I8Gemm, output_view);
         } catch (...) {

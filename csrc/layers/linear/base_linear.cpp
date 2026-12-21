@@ -1,4 +1,6 @@
 #include "base_linear.hpp"
+#include "layers/quantization/fm9g_panel.hpp"
+#include "layers/attention/hygon/profile.hpp"
 #include "../../weights/weights.hpp"
 #include "../quantization/w4_marlin_adapter.hpp"
 #include "dense.hpp"
@@ -295,6 +297,38 @@ void BaseLinear::process_weights_after_loading(infinilm::runtime::Runtime &runti
         // object. Worker failure still owns the model-wide not-Ready decision.
         typed_postload_started_ = true;
         new_quant = quantization_->process_weights_after_loading(runtime, params, pre_transpose, split_dim_);
+        if (!new_quant && runtime.device().type() == infinilm::runtime::Device::Type::kHygon &&
+            loading_tp_size_ == 8 && infinilm::hygon::enabled("INFINIOPS_QWEN3_W8A8_PANEL") &&
+            infinilm::hygon::enabled("INFINIOPS_QWEN3_W8A8_BLOCKS") &&
+            quantization_->get_quant_scheme() == infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+            const auto w = params.at("weight");
+            const auto n = w->size(0), k = w->size(1);
+            if (((k == 4096 && n == 1280) || (k == 1024 && n == 4096)) &&
+                w->is_contiguous() && w->dtype() == infinilm::runtime::DataType::kInt8) {
+                // Preserve the original for prefill and all other decode shapes.
+                auto tiled = w->view({n / 16, 16, k / 16, 16})->permute({0, 2, 1, 3});
+                auto panels = tiled->contiguous(runtime)->view({n, k});
+                runtime.syncStream();
+                params.emplace("qwen3_panel", panels);
+                new_quant = quantization_;
+            }
+        }
+        if (!new_quant && runtime.device().type() == infinilm::runtime::Device::Type::kHygon &&
+            loading_tp_size_ == 8 && infinilm::hygon::enabled("INFINILM_FM9G_W8A8_PANEL") &&
+            quantization_->get_quant_scheme() == infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8) {
+            auto w = params.at("weight");
+            const auto n = w->size(0), k = w->size(1);
+            if ((k == 8192 && (n == 3072 || n == 7392)) || (n == 8192 && (k == 1024 || k == 3696))) {
+                if (!w->is_contiguous() || w->dtype() != infinilm::runtime::DataType::kInt8)
+                    throw std::runtime_error("Expected contiguous FM9G INT8 matrix");
+                auto panels = infinilm::quantization::fm9g_reorder(runtime, w, true);
+                runtime.syncStream();
+                // Keep the original for prefill and graph shapes with no packed kernel.
+                // Two INT8 layouts consume the same matrix bytes as a single BF16 copy.
+                params.emplace("fm9g_panel", panels);
+                new_quant = quantization_;
+            }
+        }
         if (!new_quant) {
             return;
         }

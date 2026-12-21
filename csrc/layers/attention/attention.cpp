@@ -2,6 +2,8 @@
 #include "runtime/runtime.hpp"
 #include "layers/attention/hygon/profile.hpp"
 extern "C" int fm_rotary_cache(void*,const void*,const void*,const void*,const void*,const void*,const void*,void*,long,int,int,int,void*) __attribute__((weak));
+extern "C" int fm4_rotary_cache(void*,const void*,const void*,const void*,const void*,const void*,const void*,void*,long,int,int,int,void*) __attribute__((weak));
+extern "C" int fm4_bias_rotary(void*,const void*,const void*,const void*,const void*,const void*,const void*,void*,long,int,int,int,void*,const void*) __attribute__((weak));
 using FG=infinilm::execution::graph::GraphTensor;
 using FC=infinilm::execution::graph::RecordedCall;
 #include "attention.hpp"
@@ -201,7 +203,14 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     ASSERT_EQ(batch_size, 1);
 
     // 1. Project Q, K, V
-    auto [q, k, v] = qkv_proj_->forward_split(*forward_context.runtime, hidden_states_mutable);
+    infinilm::runtime::Tensor projection, pending_bias;
+    infinilm::hygon::DeferredBias pending{&projection, &pending_bias};
+    auto [q, k, v] = [&]() {
+        infinilm::hygon::ScopedValue<infinilm::hygon::DeferredBias *> scope(
+            infinilm::hygon::fm4_bias,
+            (infinilm::hygon::fm4_decode && fm4_bias_rotary && seq_len == 4) ? &pending : nullptr);
+        return qkv_proj_->forward_split(*forward_context.runtime, hidden_states_mutable);
+    }();
 
     // 2. Reshape for multi-head attention
     auto q_reshaped = q->view({seq_len, num_attention_heads_, head_dim_});
@@ -224,36 +233,53 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     auto& rt=*forward_context.runtime;
     using DT = infinilm::runtime::DataType;
     auto record_fused = [&]() -> bool {
-        if (!infinilm::hygon::fm_capture || infinilm::hygon::split_mode() < 0 || !fm_rotary_cache
-            || !rt.isGraphRecording() || seq_len != 16 || num_attention_heads_ != 8
+        const bool four = infinilm::hygon::fm4_decode && seq_len == 4;
+        const auto rotary = four ? fm4_rotary_cache : fm_rotary_cache;
+        const auto dtype = q_reshaped->dtype();
+        if (!four && (!infinilm::hygon::fm_capture || infinilm::hygon::split_mode() < 0 || seq_len != 16))
+            return false;
+        if ((dtype != DT::kBFloat16 && !(four && dtype == DT::kFloat16))
+            || !rotary || !rt.isGraphRecording() || num_attention_heads_ != 8
             || num_key_value_heads_ != 8 || head_dim_ != 128 || !forward_context.attn_metadata.slot_mapping
             || !forward_context.attn_metadata.total_sequence_lengths
-            || forward_context.attn_metadata.total_sequence_lengths.value()->numel() != 16
+            || forward_context.attn_metadata.total_sequence_lengths.value()->numel() != seq_len
             || layer_idx_ >= forward_context.kv_cache_vec.size()) return false;
         auto co = rotary_emb_->cos_cache(), si = rotary_emb_->sin_cache();
         auto kv = forward_context.kv_cache_vec.at(layer_idx_);
         auto slot = forward_context.attn_metadata.slot_mapping.value();
         auto pos = pos_ids_for_rope;
-        auto valid_index = [](const auto &v) {
+        auto valid_index = [seq_len](const auto &v) {
             return v && (v->dtype() == DT::kInt32 || v->dtype() == DT::kInt64)
-                   && v->numel() == 16 && v->is_contiguous();
+                   && v->numel() == seq_len && v->is_contiguous();
         };
         auto valid_view = [&](const auto &v) {
-            return v->dtype() == DT::kBFloat16 && v->size(1) == 8 && v->size(2) == 128
+            return v->dtype() == dtype && v->size(1) == 8 && v->size(2) == 128
                    && v->stride(0) == q_reshaped->stride(0) && v->stride(1) == 128 && v->stride(2) == 1;
         };
         if (!valid_index(slot) || !valid_index(pos) || !valid_view(q_reshaped)
             || !valid_view(k_reshaped) || !valid_view(v_reshaped) || !kv || !kv->is_contiguous()
-            || kv->dtype() != DT::kBFloat16 || kv->ndim() != 5 || kv->size(0) != 2
+            || kv->dtype() != dtype || kv->ndim() != 5 || kv->size(0) != 2
             || kv->size(1) != 512 || kv->size(2) != 256 || kv->size(3) != 8 || kv->size(4) != 128
             || !co || !si || co->ndim() != 2 || co->size(1) < 64 || co->shape() != si->shape()
             || co->stride(0) != si->stride(0) || co->stride(1) != 1 || si->stride(1) != 1
-            || co->dtype() != si->dtype() || (co->dtype() != DT::kBFloat16 && co->dtype() != DT::kFloat32))
+            || co->dtype() != si->dtype() || (co->dtype() != dtype && co->dtype() != DT::kFloat32))
             return false;
-        int f = (co->dtype() == DT::kFloat32) + 2*(pos->dtype() == DT::kInt64) + 4*(slot->dtype() == DT::kInt64);
-        rt.addGraphOperator(std::make_shared<FC>([o=rt.shared_from_this(),f,
+        int f = 8*(dtype == DT::kFloat16) + (co->dtype() == DT::kFloat32) + 2*(pos->dtype() == DT::kInt64) + 4*(slot->dtype() == DT::kInt64);
+        if (pending_bias) {
+            if (!four || q_reshaped->stride(0) != 3072) return false;
+            rt.addGraphOperator(std::make_shared<FC>([o=rt.shared_from_this(),f,
+                q1=FG(rt,q_reshaped),k1=FG(rt,k_reshaped),v1=FG(rt,v_reshaped),c1=FG(rt,co),
+                s1=FG(rt,si),p1=FG(rt,pos),j1=FG(rt,slot),ca=FG(rt,kv),bias=FG(rt,pending_bias)](){
+                if (fm4_bias_rotary(const_cast<std::byte*>(q1->data()),k1->data(),v1->data(),
+                    c1->data(),s1->data(),p1->data(),j1->data(),const_cast<std::byte*>(ca->data()),
+                    ca->stride(0),q1->stride(0),c1->stride(0),f,reinterpret_cast<void*>(o->stream()),bias->data()))
+                    throw std::runtime_error("FM9G fused bias and rotary failed");
+            },true));
+            return true;
+        }
+        rt.addGraphOperator(std::make_shared<FC>([o=rt.shared_from_this(),f,rotary,
             q1=FG(rt,q_reshaped),k1=FG(rt,k_reshaped),v1=FG(rt,v_reshaped),c1=FG(rt,co),s1=FG(rt,si),p1=FG(rt,pos),j1=FG(rt,slot),ca=FG(rt,kv)](){
-           if(fm_rotary_cache(const_cast<std::byte*>(q1->data()),k1->data(),v1->data(),c1->data(),s1->data(),p1->data(),j1->data(),
+           if(rotary(const_cast<std::byte*>(q1->data()),k1->data(),v1->data(),c1->data(),s1->data(),p1->data(),j1->data(),
              const_cast<std::byte*>(ca->data()),ca->stride(0),q1->stride(0),c1->stride(0),f,reinterpret_cast<void*>(o->stream())))
                throw std::runtime_error("fused QKV failed");
         },true));
@@ -263,6 +289,10 @@ infinilm::runtime::Tensor Attention::forward_paged_(const infinilm::runtime::Ten
     infinilm::hygon::ScopedValue<const void *> written(infinilm::hygon::written_key,
                                                       fused ? k_reshaped->data() : nullptr);
     if (!fused) {
+        if (pending_bias) {
+            infinilm::execution::submit<infini::ops::Add>(rt,
+                infini::ops::Add::DefaultConfig(rt.device().type()), projection, pending_bias, projection);
+        }
         rotary_emb_->forward(rt, q_reshaped, pos_ids_for_rope, true);
         rotary_emb_->forward(rt, k_reshaped, pos_ids_for_rope, true);
     }
