@@ -4,6 +4,25 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
+
+def _pin_moe_submitter():
+    """Opt in to a dedicated HIP submission thread on a NUMA-local CPU.
+
+    Set INFINILM_HYGON_MOE_SUBMIT_CPU to a CPU in the launcher's affinity
+    mask. The calling thread stays pinned for subsequent graph replays.
+    Existing workers retain their affinity. Leave unset for shared hosts.
+    """
+    requested = os.environ.get("INFINILM_HYGON_MOE_SUBMIT_CPU")
+    if requested is None:
+        return
+    cpu = int(requested)
+    allowed = os.sched_getaffinity(0)
+    if cpu not in allowed:
+        raise ValueError(f"MoE submit CPU {cpu} outside allowed CPUs {sorted(allowed)}")
+    if allowed != {cpu}:
+        os.sched_setaffinity(0, {cpu})
+
+
 def prepare(case, inputs, role):
     if role != "candidate":
         raise ValueError("native adapter is candidate-only")
@@ -30,6 +49,7 @@ def prepare(case, inputs, role):
     if kind == "moe_route":
         if v.get("num_fused_shared_experts",0) or v.get("scoring_func") != "sqrtsoftplus" or not v.get("renormalize"):
             raise NotImplementedError("route contract does not match mainline native operator")
+        _pin_moe_submitter()
         weights = torch.empty((v["gating_output"].shape[0],v["topk"]), device="cuda",dtype=torch.float32)
         ids = torch.empty_like(weights,dtype=torch.int64)
         args = [wrap(t) for t in (v["gating_output"],v["correction_bias"].float(),weights,ids)]

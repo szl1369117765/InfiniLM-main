@@ -1,13 +1,8 @@
 """Exercise the production chunk coordinator with real H2D and dependent compute."""
 
 import ctypes
-import json
-from pathlib import Path
-import sys
-import time
 
 import torch
-from infinilm import _core as core
 from infinilm._core.graph_chunked_transfer import GraphCompletionMailbox
 
 
@@ -65,7 +60,11 @@ class HygonGraphPipeline:
             observer.prepare(value)
 
     def launch(self):
-        self.graph.replay()
+        # Replay launches on the *current* stream, independent of capture.
+        # complete() and close() drain the producer, including the final
+        # consumer-to-producer edge that publishes the four mailboxes.
+        with torch.cuda.stream(self.producer):
+            self.graph.replay()
 
     def ready(self, index):
         return bool(self.timestamp(index))
@@ -75,7 +74,10 @@ class HygonGraphPipeline:
 
     def complete(self):
         self.producer.synchronize()
-        assert all(observer.completion_timestamp_ns for observer in self.observers)
+        missing = [i for i, observer in enumerate(self.observers)
+                   if not observer.completion_timestamp_ns]
+        if missing:
+            raise RuntimeError(f"Graph completion not observed for chunks {missing}")
 
     def close(self):
         self.producer.synchronize()
