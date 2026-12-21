@@ -51,6 +51,7 @@ public:
             check_owner();
             py::gil_scoped_release release;
             transaction_->close();
+            transaction_->release_signal(signal_);
             transaction_.reset();
         } catch (...) { std::terminate(); }
         // release's scope has ended: member py::objects are destroyed with GIL.
@@ -61,6 +62,12 @@ public:
         auto &transaction = live();
         return fixed_context_ ? transaction.submit_on_current_device()
                               : transaction.submit();
+    }
+
+    bool enable_signal() {
+        check_owner();
+        if (!fixed_context_ || !reuse_event()) return false;
+        return live().enable_signal(signal_);
     }
 
     bool reuse_event() const noexcept {
@@ -107,6 +114,7 @@ public:
             py::gil_scoped_release release;
             if (transaction_) {
                 transaction_->close();
+                transaction_->release_signal(signal_);
                 transaction_.reset();
             }
         }
@@ -140,7 +148,10 @@ private:
             if (bound->wait_only) {
                 auto *self = bound->notification;
                 self->check_owner();
-                self->live().submit_wait(self->fixed_context_);
+                if (self->signal_.address)
+                    self->live().submit_signal_wait(self->signal_);
+                else
+                    self->live().submit_wait(self->fixed_context_);
                 Py_RETURN_NONE;
             }
             return PyBool_FromLong(bound->notification->submit());
@@ -171,6 +182,7 @@ private:
     const bool fixed_context_;
     const EventTransaction::Reuse reuse_policy_;
     py::object producer_owner_, consumer_owner_;
+    EventTransaction::DeviceSignal signal_;
     std::unique_ptr<EventTransaction> transaction_;
 };
 
@@ -265,6 +277,9 @@ close; an already closed object can be garbage-collected on another thread.
              py::arg("event_flags"), py::arg("producer_owner"),
              py::arg("consumer_owner"), py::kw_only(),
              py::arg("fixed_context") = false, py::arg("reuse_event") = true)
+        .def("enable_device_signal", &StreamNotification::enable_signal,
+             "Opt in to DTK same-device signals for fixed, wait-only callbacks. "
+             "Returns false if the event path must be used.")
         .def_property_readonly("reuse_event", &StreamNotification::reuse_event)
         .def("submit", &StreamNotification::submit)
         .def("bind_submit", &StreamNotification::bind_submit, py::arg("wait_only") = false,

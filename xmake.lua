@@ -120,6 +120,15 @@ target("infinilm_runtime")
     end
     add_links("infiniops", "infiniccl", "infinirt", { public = true })
 
+    local dtk = os.getenv("DTK_ROOT")
+    if is_plat("linux") and dtk and os.isfile(path.join(dtk, "include/hip/hip_runtime_api.h"))
+            and os.isfile(path.join(dtk, "lib/libgalaxyhip.so")) then
+        add_defines("INFINILM_DTK_STREAM_SIGNAL")
+        add_includedirs(path.join(dtk, "include"))
+        add_linkdirs(path.join(dtk, "lib"))
+        add_links("galaxyhip")
+    end
+
     add_files("csrc/runtime/*.cc")
     add_files("csrc/runtime/tensor/*.cc")
     add_files("csrc/execution/trace/op_trace.cc")
@@ -158,8 +167,9 @@ target("_infinilm")
     add_includedirs(INFINI_ROOT .. "/include")
     add_includedirs(INFINI_ROOT .. "/include/infiniccl")
 
-    add_files("csrc/**.cpp|runtime/**.cpp")
-    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc")
+    -- Do not compile Jupyter autosaves of existing translation units.
+    add_files("csrc/**.cpp|runtime/**.cpp|**.ipynb_checkpoints/**.cpp")
+    add_files("csrc/**.cc|runtime/**.cc|execution/graph/graph.cc|execution/trace/op_trace.cc|**.ipynb_checkpoints/**.cc")
     if not has_config("row-batch-plan") then
         remove_files("csrc/layers/linear/row_batch_plan.cpp")
     end

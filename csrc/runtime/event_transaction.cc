@@ -6,6 +6,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include "hygon_signal.hpp"
 
 namespace infinilm::runtime {
 namespace rt = infini::rt::runtime;
@@ -78,6 +79,59 @@ void EventTransaction::submit_wait(bool fixed_context) {
         infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
         submit_impl(false);
     }
+}
+
+bool EventTransaction::enable_signal(DeviceSignal &signal) {
+    check_context();
+    if (state_ != State::Ready || signal.address)
+        throw std::logic_error("signal setup requires a fresh, drained binding");
+#ifdef INFINILM_DTK_STREAM_SIGNAL
+    if (runtime_->device().type() != Device::Type::kHygon ||
+        reuse_ != Reuse::Persistent || !producer_ || !consumer_ || producer_ == consumer_)
+        return false;
+    infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+    void *address = nullptr;
+    if (!hygon::allocate_signal(&address)) return false;
+    signal.address = address;
+    // Initialize before the first wait. Never rely on the allocator's contents.
+    try {
+        hygon::reset_signal(producer_, address);
+        synchronize(producer_);
+    } catch (...) { state_ = State::Failed; throw; }
+    signal.generation = 0;
+    return true;
+#else
+    return false;
+#endif
+}
+
+void EventTransaction::submit_signal_wait(DeviceSignal &signal) {
+    check_context();
+    if (state_ != State::Ready || !signal.address)
+        throw std::logic_error("signal wait requires a ready transaction");
+#ifdef INFINILM_DTK_STREAM_SIGNAL
+    // One outstanding submission per binding. A full consumer drain before
+    // reuse makes equality unambiguous even across uint32_t wraparound.
+    consumer_ready_.store(false, std::memory_order_relaxed);
+    completed_at_ns_.store(0, std::memory_order_relaxed);
+    completion_recorded_ = false;
+    state_ = State::InFlight;
+    try {
+        hygon::submit_signal(producer_, consumer_, signal.address, ++signal.generation);
+    } catch (...) { state_ = State::Failed; throw; }
+#else
+    throw std::logic_error("DTK stream signals are not available");
+#endif
+}
+
+void EventTransaction::release_signal(DeviceSignal &signal) {
+    if (!signal.address) return;
+    if (state_ != State::Closed) throw std::logic_error("drain before releasing signal");
+#ifdef INFINILM_DTK_STREAM_SIGNAL
+    infini::rt::DeviceGuard guard{runtime_->device().type(), runtime_->device().index(), true};
+    hygon::free_signal(signal.address);
+    signal.address = nullptr;
+#endif
 }
 
 bool EventTransaction::submit_impl(bool observe_ready) {

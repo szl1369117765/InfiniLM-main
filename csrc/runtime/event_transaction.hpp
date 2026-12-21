@@ -35,6 +35,15 @@ public:
     bool submit_on_current_device();
     // Enqueue the same dependency without a host readiness observation.
     void submit_wait(bool fixed_context);
+    // Optional fixed-context, same-device dependency. The binding owns this
+    // storage to keep the EventTransaction ABI unchanged for existing clients.
+    struct DeviceSignal {
+        void *address = nullptr;
+        uint32_t generation = 0;
+    };
+    bool enable_signal(DeviceSignal &);
+    void submit_signal_wait(DeviceSignal &);
+    void release_signal(DeviceSignal &);
     // Outside the API timing window: proves consumer completion before reuse.
     void complete();
     void record_consumer_completion();
