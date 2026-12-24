@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../layers/common_modules.hpp"
+#include "../../layers/attention/hygon/profile.hpp"
 #include <cmath>
 #include <exception>
 #include <memory>
@@ -57,9 +58,56 @@ public:
             throw;
         }
     }
+    infinilm::runtime::Tensor forward(infinilm::runtime::Runtime &rt,
+                                      const infinilm::runtime::Tensor &x) const {
+        if (!infinilm::hygon::fm_fuse_activation() || !rt.isGraphRecording() || x->numel()!=16*8192)
+            return MLP::forward(rt,x);
+        auto input=x;
+        auto gate=gate_up_proj_->forward(rt,input);
+        auto shape=gate->shape();
+        if (shape.empty() || shape.back()!=7392 || gate->numel()!=16*7392)
+            throw std::logic_error("Unexpected FM9G MLP projection");
+        shape.back()=3696;
+        // Shape-only view. The down projection consumes both halves via the
+        // deferred activation, with no partially initialized intermediate.
+        auto view=gate->view({2,16,3696})->narrow({{0,0,1}})->view(shape);
+        infinilm::hygon::FMActivation producer{&gate,nullptr,nullptr,0.f};
+        infinilm::hygon::ScopedValue<infinilm::hygon::FMActivation*> guard(
+            infinilm::hygon::fm_activation,&producer);
+        auto y=down_proj_->forward(rt,view);
+        if (!producer.consumed) throw std::logic_error("FM9G gated activation was not consumed");
+        return y;
+    }
 };
 
-using FM9GDecoderLayer = infinilm::layers::causal_lm_templates::TextDecoderLayer<FM9GAttention, FM9GMLP>;
+using DecoderBase = infinilm::layers::causal_lm_templates::TextDecoderLayer<FM9GAttention, FM9GMLP>;
+class FM9GDecoderLayer final : public DecoderBase {
+    using Tensor = infinilm::runtime::Tensor;
+public:
+    using DecoderBase::DecoderBase;
+    std::tuple<Tensor,Tensor> forward(const Tensor &positions, Tensor &x, Tensor &residual,
+                                      infinilm::global_state::ForwardContext &context) {
+        if (!infinilm::hygon::fm_fuse_activation() || !context.runtime ||
+            !context.runtime->isGraphRecording() || !x || x->numel()!=16*8192)
+            return DecoderBase::forward(positions,x,residual,context);
+        auto project = [&](auto &norm, auto op) {
+            if (!residual) {
+                norm->forward_inplace(*context.runtime,x,residual);
+                return op();
+            }
+            Tensor weight=norm->weight();
+            infinilm::hygon::FMActivation producer{&x,&residual,&weight,float(norm->eps())};
+            infinilm::hygon::ScopedValue<infinilm::hygon::FMActivation*> guard(
+                infinilm::hygon::fm_activation,&producer);
+            auto result=op();
+            if (!producer.consumed) throw std::logic_error("FM9G normalization was not consumed");
+            return result;
+        };
+        x=project(input_layernorm_,[&]{return self_attn_->forward(positions,x,context);});
+        x=project(post_attention_layernorm_,[&]{return mlp_->forward(*context.runtime,x);});
+        return {x,residual};
+    }
+};
 
 using FM9GModel = infinilm::layers::causal_lm_templates::TextModel<FM9GDecoderLayer, true>;
 

@@ -2,6 +2,8 @@
 #include "base/fm9g_panel_config.h"
 #endif
 #include "layers/quantization/fm9g_panel.hpp"
+#include "layers/attention/hygon/profile.hpp"
+#include "execution/graph/graph.hpp"
 #include <cstring>
 #include <cstdlib>
 #include "layers/quantization/compressed_tensors.hpp"
@@ -168,10 +170,51 @@ infinilm::runtime::Tensor CompressedTensors::forward(
         if (bias_opt) {
             bias_opt = std::make_optional(bias_opt.value()->as_strided({batch, out_features}, {0, 1}));
         }
+        const auto quant = infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type());
+        const infini::ops::Config *packing = &quant;
+#if __has_include("base/fm9g_panel_config.h")
+        infini::ops::FM9GInterleavedConfig packed_quant, packed_gemm;
+        const bool long_panel = use_panel && blocks == 1 && batch == 16 && runtime.isGraphRecording()
+            && infinilm::hygon::fm_long_decode
+            && !infinilm::hygon::enabled("INFINILM_FM9G_PLAIN_ACTIVATIONS");
+        const bool tiled = long_panel && (in_features == 8192 || in_features == 3696);
+        if (tiled) {
+            packed_quant.set_implementation_index(quant.implementation_index());
+            packing = &packed_quant;
+        }
+#endif
         try {
+#if __has_include("base/fm9g_panel_config.h")
+            auto* producer = infinilm::hygon::fm_activation;
+            if (tiled && producer && !producer->consumed) {
+                using GT = infinilm::execution::graph::GraphTensor;
+                using Call = infinilm::execution::graph::RecordedCall;
+                const auto source = *producer->source;
+                const bool norm = producer->residual != nullptr;
+                const auto res = norm ? *producer->residual : source;
+                const auto wt = norm ? *producer->weight : source;
+                using DT = infinilm::runtime::DataType;
+                if (!source || !res || !wt || norm != (in_features==8192) ||
+                    source->dtype()!=DT::kBFloat16 || res->dtype()!=DT::kBFloat16 || wt->dtype()!=DT::kBFloat16 ||
+                    !source->is_contiguous() || !res->is_contiguous() || !wt->is_contiguous() ||
+                    source->numel()!=(norm ? 16*8192 : 16*7392) || source->data()!=input_view->data() ||
+                    (norm && (res->numel()!=16*8192 || wt->numel()!=8192 || res->data()==source->data())))
+                    throw std::logic_error("Invalid FM9G W8A8 activation producer");
+                runtime.addGraphOperator(std::make_shared<Call>(
+                    [rt=runtime.shared_from_this(), norm, eps=producer->epsilon,
+                     x=GT(runtime,source), r=GT(runtime,res), w=GT(runtime,wt),
+                     a=GT(runtime,input_packed), s=GT(runtime,input_scale)] {
+                        if (fm9g_pack16(x->data(),norm?const_cast<std::byte*>(r->data()):nullptr,
+                                        norm?w->data():nullptr,eps,const_cast<std::byte*>(a->data()),
+                                        const_cast<std::byte*>(s->data()),reinterpret_cast<void*>(rt->stream())))
+                            throw std::runtime_error("FM9G fused activation failed");
+                    }, true));
+                producer->consumed = true;
+            } else
+#endif
             infinilm::execution::submit<infini::ops::PerChannelQuantI8>(
                 runtime, infinilm::execution::RecordingPolicy::AllowHostReplay,
-                infini::ops::PerChannelQuantI8::DefaultConfig(runtime.device().type()),
+                *packing,
                 blocks == 1 ? input_view : input_view->view({batch * blocks, in_features / blocks}),
                 blocks == 1 ? input_packed : input_packed->view({batch * blocks, in_features / blocks}),
                 blocks == 1 ? input_scale : input_scale->view({batch * blocks, 1}));
@@ -180,7 +223,14 @@ infinilm::runtime::Tensor CompressedTensors::forward(
             const infini::ops::Config *projection = &base;
 #if __has_include("base/fm9g_panel_config.h")
             infini::ops::FM9GPanelConfig panel;
-            if (use_panel) {
+            infini::ops::FM9GLongOutputConfig output_gemm;
+            if (tiled) {
+                packed_gemm.set_implementation_index(base.implementation_index());
+                projection = &packed_gemm;
+            } else if (long_panel && in_features == 1024 && out_features == 8192) {
+                output_gemm.set_implementation_index(base.implementation_index());
+                projection = &output_gemm;
+            } else if (use_panel) {
                 panel.set_implementation_index(base.implementation_index());
                 projection = &panel;
             }

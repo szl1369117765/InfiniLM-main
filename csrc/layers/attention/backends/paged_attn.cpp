@@ -166,7 +166,9 @@ infinilm::runtime::Tensor PagedAttentionImpl::forward(const AttentionLayer &laye
         const int dev = runtime.device().index();
         const auto width = table->size(1);
         const bool small = width == 1 && fma16 && infinilm::hygon::enabled("FM_SHORT_256");
-        const int mode = infinilm::hygon::split_mode();
+        const int selected = infinilm::hygon::split_mode();
+        const int mode = selected == 2 && infinilm::hygon::fm_long_decode &&
+            !infinilm::hygon::enabled("INFINILM_FM9G_STANDARD_SPLIT") ? 16 : selected;
         if (infinilm::hygon::fm_capture && runtime.isGraphRecording() && unsigned(dev) < 8
             && seq_len == 16 && num_heads_ == 8 && num_kv_heads_ == 8 && value_head_dim == 128
             && head_dim_ == 128 && kv_window.size() == 2 && kv_window[0] < 0

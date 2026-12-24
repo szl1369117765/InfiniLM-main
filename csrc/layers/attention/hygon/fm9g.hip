@@ -106,11 +106,17 @@ void lsplit(const U* __restrict__ q,const U* __restrict__ k,const U* __restrict_
     mx=fmaxf(mx,dot[i]);
  }
  __shared__ float M[S*4],L[S*4],Val[Fast==1?S:S*4][128];
- if(!c)M[g]=mx;
+ if constexpr(Fast==2){
+    // Only the maximum can be reordered. The FP32 numerator and denominator
+    // retain the original order, including the partial final split.
+    mx=fmaxf(mx,__shfl_xor(mx,16));
+    mx=fmaxf(mx,__shfl_xor(mx,32));
+    if(!l)M[t>>6]=mx;
+ }else if(!c)M[g]=mx;
  __syncthreads();
- float top=M[l%(S*4)];
+ float top=M[l%(Fast==2?S:4*S)];
  #pragma unroll
- for(int i=S*2;i>0;i/=2)top=fmaxf(top,__shfl_xor(top,i,4*S));
+ for(int i=(Fast==2?S/2:S*2);i>0;i/=2)top=fmaxf(top,__shfl_xor(top,i,4*S));
 
  float z=0,acc[8]={};
  #pragma unroll
@@ -180,6 +186,36 @@ void lmerge(const float* __restrict__ tmp,U*y,const int *len,int parts){
  __syncthreads();
  if(t<128)y[row*128+(t&15)*8+(t>>4)]=tobf(((s[0][t]+s[1][t])+(s[2][t]+s[3][t]))/den);
 }
+
+__global__ __launch_bounds__(512)
+void fm_merge_long(const float* __restrict__ tmp,U*y,const int* len,int parts){
+ int row=blockIdx.x,t=threadIdx.x,l=t&63;
+ int used=(len[row>>3]+63)/64;
+ const float *md=tmp+16*8*parts*128+row*parts*2;
+ __shared__ float w[128],s[4][128];
+ float mx=-INFINITY;
+ float2 a=l<used?*(const float2*)(md+2*l):make_float2(-INFINITY,0.f);
+ float2 b=l+64<used?*(const float2*)(md+2*(l+64)):make_float2(-INFINITY,0.f);
+ mx=fmaxf(a.x,b.x);
+ #pragma unroll
+ for(int j=32;j>0;j/=2)mx=fmaxf(mx,__shfl_xor(mx,j));
+ float f=expf(a.x-mx),h=expf(b.x-mx);
+ if(t<64){w[l]=f; w[l+64]=h;}
+ float den=f*a.y;
+ // Keep the single rounding of the original scalar reduction loop.
+ if(l+64<used)den=fmaf(h,b.y,den);
+ #pragma unroll
+ for(int j=32;j>0;j/=2)den+=__shfl_xor(den,j);
+ __syncthreads();
+ int c=t&127,g=t>>7;
+ float acc=0;
+ #pragma unroll 8
+ for(int i=g;i<used;i+=4)acc=fmaf(w[i],tmp[(row*parts+i)*128+c],acc);
+ s[g][c]=acc;
+ __syncthreads();
+ if(t<128)y[row*128+(t&15)*8+(t>>4)]=tobf(((s[0][t]+s[1][t])+(s[2][t]+s[3][t]))/den);
+ return;
+}
 // One shared workspace per rank. All layers are serialized on the model stream.
 static float* scratch[8]={};
 extern "C" int longinit(int dev){
@@ -211,6 +247,15 @@ extern "C" int longatt(int dev,const void*q,const void*k,const void*v,void*y,con
  case 13:SPLIT(8,4,0,2);break;
  case 14:SPLIT(4,4,0,1);break;
  case 15:SPLIT(4,4,1,1);break;
+ case 16:{
+    if(ts<17)return 103;
+    const int parts=ts*4;
+    lsplit<8,2,2,0><<<dim3(8,parts,16),512,0,st>>>((const U*)q,(const U*)k,(const U*)v,
+        (const int*)len,(const int*)table,qs,ts,scale,scratch[dev]);
+    if(hipGetLastError())return 101;
+    fm_merge_long<<<128,512,0,st>>>(scratch[dev],(U*)y,(const int*)len,parts);
+    break;
+ }
  default:return 102;}
  return hipGetLastError();
 }

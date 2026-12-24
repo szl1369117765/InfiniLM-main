@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdlib>
 #include <cstring>
+extern "C" int fm9g_pack16(const void*, void*, const void*, float, void*, void*, void*) __attribute__((weak));
 
 namespace infinilm::runtime { class Tensor; }
 namespace infinilm::hygon {
@@ -31,6 +32,23 @@ inline thread_local bool fm_single_load = false;
 inline thread_local bool fm_capture = false;
 // True only while recording the bounded four-request FM9G TP8 decode graphs.
 inline thread_local bool fm4_decode = false;
+// Bounded decode graph only. The weight layout additionally gates the W8A8 path.
+inline thread_local bool fm_long_decode = false;
+
+// A private, one-use producer for the immediately following INT8 projection.
+// A null residual/weight pair selects the packed [gate, up] producer.
+struct FMActivation {
+    const runtime::Tensor *source;
+    runtime::Tensor *residual;
+    const runtime::Tensor *weight;
+    float epsilon;
+    bool consumed = false;
+};
+inline thread_local FMActivation *fm_activation = nullptr;
+inline bool fm_fuse_activation() {
+    return fm_long_decode && fm9g_pack16 &&
+        !enabled("INFINILM_FM9G_PLAIN_ACTIVATIONS") && !enabled("INFINILM_FM9G_DISABLE_FUSION");
+}
 inline thread_local const void *written_key = nullptr;
 template <typename T> struct ScopedValue {
     T &target;

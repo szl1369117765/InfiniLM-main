@@ -1,4 +1,5 @@
 #include "layers/attention/hygon/profile.hpp"
+#include "layers/quantization/base_quantization.hpp"
 #include "paged_compiler.hpp"
 #include "../../utils.hpp"
 #include "paged_decode_bucket.hpp"
@@ -164,6 +165,9 @@ void PagedCompiler::compile() {
             && model_config->get_or<std::string>("model_type", "") == "fm9g7b"
             && model_config->get_or<size_t>("hidden_size", 0) == 8192;
         const bool fm = fm_model && model_config->get_dtype() == infinilm::runtime::DataType::kBFloat16;
+        const bool fm_i8 = fm && infinilm::hygon::enabled("INFINILM_FM9G_W8A8_PANEL")
+            && model_config->get_quantization_method()->get_quant_scheme() ==
+                infinilm::quantization::QuantScheme::COMPRESSED_TENSOR_W8A8I8;
         const bool fm_half = fm_model && model_config->get_dtype() == infinilm::runtime::DataType::kFloat16;
         infinilm::hygon::ScopedValue<bool> capture(infinilm::hygon::fm_capture, fm);
         if (decode_batch_sizes_.empty()) {
@@ -274,6 +278,11 @@ void PagedCompiler::compile() {
                 (fm || fm_half) && b == 4 && max_batch_size == 16 && nblocks == 512
                 && paged_config->block_size() == 256 && block_per_req <= 32
                 && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES"));
+            infinilm::hygon::ScopedValue<bool> fm_long(infinilm::hygon::fm_long_decode,
+                fm_i8 && b == 16 && max_batch_size == 16 && nblocks == 512
+                && paged_config->block_size() == 256 && block_per_req > 16 && block_per_req <= 32
+                && infinilm::hygon::enabled("INFINILM_TP8_FIXED_BATCHES")
+                && !infinilm::hygon::enabled("INFINILM_FM9G_INT8_KV"));
             auto input = make_decode_input(b, block_per_req,
                                            block_tables_holder, logical_bound);
 
