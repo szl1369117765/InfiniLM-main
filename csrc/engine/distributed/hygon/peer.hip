@@ -47,6 +47,36 @@ struct alignas(256) Mail09 {
 };
 struct Routes09 { Mail09 *p[P]; };
 Routes09 routes{};
+#ifdef INFINILM_FM9G_TP8_STARTUP
+// The first eager forward of each bucket can reach the ranks seconds apart
+// (lazy device and model initialization). Rendezvous on the model streams
+// before entering the bounded payload exchange. Never queue a host barrier:
+// a single thread may issue all eight kernels in order.
+constexpr int buckets09 = 8; // four sizes, two dtypes
+struct Startup09 {
+    uint32_t arrived[buckets09][P];
+    uint32_t missing[buckets09];
+};
+struct StartupTable09 { Startup09 *p[P]; };
+StartupTable09 startup09{};
+// As with the epoch counters, each rank submits its own operations in order.
+bool started09[P][buckets09]{};
+__global__ void fm9gRendezvous09(StartupTable09 tab, unsigned me, int bucket) {
+    const unsigned lane = threadIdx.x;
+    if (lane >= P) return;
+    auto &here = *tab.p[me];
+    __atomic_store_n(&tab.p[lane]->arrived[bucket][me], 1u, __ATOMIC_RELEASE);
+    const auto begin = wall_clock64();
+    // Separate, finite cold-start budget. The data kernels retain the
+    // original 75M tick deadline even on their first invocation.
+    while (!__atomic_load_n(&here.arrived[bucket][lane], __ATOMIC_ACQUIRE)) {
+        if (wall_clock64() - begin > 450000000ull) {
+            __atomic_fetch_or(&here.missing[bucket], 1u << lane, __ATOMIC_RELAXED);
+            break;
+        }
+    }
+}
+#endif
 __device__ __forceinline__ void send09(Word09* ptr,Word09 v){
     __atomic_store_n(ptr,v,__ATOMIC_RELAXED);
     return;
@@ -221,6 +251,10 @@ extern "C" int q9tp_init(){
         }
         TRY(hipExtMallocWithFlags((void**)&peers.p[r],(stripes+extra)*sizeof(Stripe),hipDeviceMallocUncached));
         TRY(hipExtMallocWithFlags((void**)&routes.p[r],Tiles*sizeof(Mail09),hipDeviceMallocUncached));
+#ifdef INFINILM_FM9G_TP8_STARTUP
+        TRY(hipExtMallocWithFlags((void**)&startup09.p[r], sizeof(Startup09), hipDeviceMallocUncached));
+        TRY(hipMemset(startup09.p[r], 0, sizeof(Startup09)));
+#endif
         TRY(hipMemset(routes.p[r],0,Tiles*sizeof(Mail09)));
         small.p[r]=peers.p[r]+stripes;
         TRY(hipMemset(peers.p[r],0,(stripes+extra)*sizeof(Stripe)));
@@ -234,6 +268,21 @@ extern "C" int q9tp_active(){return int(active);}
 extern "C" int q9tp_ar(int rank,const void* input,void* output,int rows,int bf,void* stream){
     if(!active||unsigned(rank)>=P||(rows!=4&&rows!=8&&rows!=16&&rows!=32)||!input||!output||
        ((uintptr_t(input)|uintptr_t(output))&15u))return -1;
+#ifdef INFINILM_FM9G_TP8_STARTUP
+    const int bucket = (bf ? 4 : 0) + (rows == 4 ? 0 : rows == 8 ? 1 : rows == 16 ? 2 : 3);
+    if (!started09[rank][bucket]) {
+        auto st = static_cast<hipStream_t>(stream);
+        hipStreamCaptureStatus capture;
+        TRY(hipStreamIsCapturing(st, &capture));
+        // FM9G warms each shape eagerly. Do not record a one-shot wait in
+        // a replayable graph or mark a captured operation as already run.
+        if (capture == hipStreamCaptureStatusNone) {
+            fm9gRendezvous09<<<1,64,0,st>>>(startup09, rank, bucket);
+            TRY(hipGetLastError());
+            started09[rank][bucket] = true;
+        }
+    }
+#endif
     // At eight rows the mailbox avoids two separate payload/flag barriers.
     // Both precisions accumulate in rank order in FP32 and round only once.
     if (rows == 8 || (bf && (rows == 16 || rows == 32))) {
@@ -263,6 +312,18 @@ extern "C" int q9tp_check(){
     int prev;TRY(hipGetDevice(&prev));
     for(int r=0;r<8;r++){
         TRY(hipSetDevice(r));
+#ifdef INFINILM_FM9G_TP8_STARTUP
+        uint32_t missing[buckets09];
+        TRY(hipMemcpy(missing, startup09.p[r]->missing, sizeof(missing), hipMemcpyDeviceToHost));
+        for (int k=0; k<buckets09; ++k) {
+            if (missing[k]) {
+                fprintf(stderr, "FM9G TP8 startup timeout rank=%d rows=%d bf16=%d missing=0x%x\n",
+                        r, 4 << (k%4), k/4, missing[k]);
+                (void)hipSetDevice(prev);
+                return -3;
+            }
+        }
+#endif
         for(int b=0;b<Tiles;b++) {
             uint32_t error=0;
             TRY(hipMemcpy(&error,&routes.p[r][b].fault,sizeof(error),hipMemcpyDeviceToHost));
